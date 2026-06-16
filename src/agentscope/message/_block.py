@@ -1,5 +1,9 @@
 # -*- coding: utf-8 -*-
-"""The content blocks of messages."""
+"""消息内容块模块
+
+定义消息中各种类型的内容块，包括文本、思考过程、二进制数据、
+提示信息、工具调用和工具结果等。
+"""
 import uuid
 from enum import StrEnum
 from typing import Literal, List, TypeAlias
@@ -9,183 +13,203 @@ from ..permission import PermissionRule
 
 
 class TextBlock(BaseModel):
-    """The text block."""
+    """文本内容块
+
+    用于存储纯文本消息内容。
+    """
 
     type: Literal["text"] = "text"
-    """The type of the text block, which is always 'text'."""
+    """内容块类型，固定为 'text'"""
     text: str
-    """The text content of the block."""
+    """文本内容"""
     id: str = Field(default_factory=lambda: uuid.uuid4().hex)
-    """The unique identifier of the block."""
+    """内容块的唯一标识符"""
 
 
 class ThinkingBlock(BaseModel):
-    """The thinking block.
+    """思考过程内容块
 
-    Allows extra provider-specific fields (e.g. Anthropic's ``signature``)
-    via ``extra="allow"`` so that model implementations can pass
-    arbitrary metadata without subclassing.
+    用于存储模型的思考过程内容（如链式思考 CoT）。
+    支持允许额外的提供商特定字段（如 Anthropic 的 `signature`），
+    通过 `extra="allow"` 使得模型实现可以传递任意元数据而无需子类化。
     """
 
     model_config = ConfigDict(extra="allow")
 
     type: Literal["thinking"] = "thinking"
-    """The type of the thinking block, which is always 'thinking'."""
+    """内容块类型，固定为 'thinking'"""
     thinking: str
-    """The thinking content of the block."""
+    """思考过程内容"""
     id: str = Field(default_factory=lambda: uuid.uuid4().hex)
-    """The unique identifier of the block."""
+    """内容块的唯一标识符"""
 
 
 class Base64Source(BaseModel):
-    """The base64 source."""
+    """Base64 编码数据源
+
+    用于表示以 base64 编码的二进制数据，如图片、音频等。
+    """
 
     type: Literal["base64"] = "base64"
-    """The type of the base64 source, which is always 'base64'."""
+    """数据源类型，固定为 'base64'"""
     data: str
-    """The base64-encoded data."""
+    """Base64 编码的数据内容"""
     media_type: str
-    """The media type of the data, e.g., 'image/png', 'audio/mpeg', etc."""
+    """数据媒体类型，如 'image/png'、'audio/mpeg' 等"""
 
 
 class URLSource(BaseModel):
-    """The URL source."""
+    """URL 数据源
+
+    用于表示通过 URL 访问的数据，如网络图片等。
+    """
 
     type: Literal["url"] = "url"
-    """The type of the URL source, which is always 'url'."""
+    """数据源类型，固定为 'url'"""
     url: AnyUrl
-    """A valid URI string conforming to RFC 3986."""
+    """符合 RFC 3986 的有效 URI 字符串"""
     media_type: str
-    """The media type of the data, e.g., 'image/png', 'audio/mpeg', etc."""
+    """数据媒体类型，如 'image/png'、'audio/mpeg' 等"""
 
     @field_serializer("url")
     def serialize_url(self, url: AnyUrl) -> str:
-        """Serialize the URL to a string."""
+        """将 URL 序列化为字符串"""
         return str(url)
 
 
 class DataBlock(BaseModel):
-    """The data block for binary content (images, audio, video, etc.)."""
+    """数据内容块
+
+    用于存储二进制内容（图片、音频、视频等）。
+    """
 
     type: Literal["data"] = "data"
-    """The type of the data block, which is always 'data'."""
+    """内容块类型，固定为 'data'"""
     id: str = Field(default_factory=lambda: uuid.uuid4().hex)
-    """The unique identifier of the block."""
+    """内容块的唯一标识符"""
     source: Base64Source | URLSource
-    """The source of the data, which can be either a base64-encoded string or
-    a URL."""
+    """数据源，可以是 Base64 编码字符串或 URL"""
     name: str | None = None
-    """The name of the data block, which is optional."""
+    """数据块的名称，可选"""
 
 
 class HintBlock(BaseModel):
-    """A block used to provide instructions or hints to the LLM during the
-    reasoning-acting loop. When passed to the LLM API, the hint block is
-    converted into a user message.
+    """提示内容块
 
-    The ``hint`` field can be a plain string (text-only) or a list of
-    :class:`TextBlock` / :class:`DataBlock` for multimodal content
-    (e.g. a background tool result containing both text and an image).
+    用于在推理-行动循环中向 LLM 提供指令或提示。
+    传递给 LLM API 时，提示块会被转换为用户消息。
+
+    `hint` 字段可以是纯字符串（仅文本）或 TextBlock/DataBlock 列表
+    （多模态内容，如包含文本和图片的后台工具结果）。
     """
 
     type: Literal["hint"] = "hint"
-    """The type of the hint block, which is always 'hint'."""
+    """内容块类型，固定为 'hint'"""
     hint: str | list[TextBlock | DataBlock]
-    """The hint content — plain text or a list of content blocks for
-    multimodal data."""
+    """提示内容 — 纯文本或多模态内容块列表"""
     id: str = Field(default_factory=lambda: uuid.uuid4().hex)
-    """The unique identifier of the block."""
+    """内容块的唯一标识符"""
     source: str | None = None
-    """The sender or origin of this hint. For team messages this is the
-    sender's display name (e.g. ``"alice"``); for system notifications
-    it may be ``"system"`` or ``None``."""
+    """提示的发送者或来源。对于团队消息，这是发送者的显示名称（如 "alice"）；
+    对于系统通知，可能是 "system" 或 None"""
 
 
 class ToolCallState(StrEnum):
-    """The state of the tool call."""
+    """工具调用状态枚举
+
+    定义工具调用在生命周期中的各种状态。
+    """
 
     PENDING = "pending"
+    """待处理：工具调用尚未被权限系统处理"""
     ASKING = "asking"
+    """询问中：等待用户确认"""
     ALLOWED = "allowed"
+    """已允许：获得权限系统/用户许可，等待执行"""
     SUBMITTED = "submitted"
+    """已提交：已提交到外部执行，等待结果"""
     FINISHED = "finished"
+    """已完成：工具调用已完成（成功或失败）"""
 
 
 class ToolCallBlock(BaseModel):
-    """The tool call block.
+    """工具调用内容块
 
-    Allows extra provider-specific fields (e.g. the OpenAI Responses API's
-    ``call_id``) via ``extra="allow"`` without requiring subclassing.
+    支持允许额外的提供商特定字段（如 OpenAI Responses API 的 `call_id`），
+    通过 `extra="allow"` 使得无需子类化即可传递任意元数据。
     """
 
     model_config = ConfigDict(use_enum_values=True, extra="allow")
 
     type: Literal["tool_call"] = "tool_call"
-    """The type of the tool call block, which is always 'tool_call'."""
+    """内容块类型，固定为 'tool_call'"""
     id: str
-    """The unique identifier of the tool call block."""
+    """工具调用块的唯一标识符"""
     name: str
-    """The name of the tool to be called."""
+    """要调用的工具名称"""
     input: str
-    """The raw JSON string input of the tool, accumulated during streaming."""
+    """工具的原始 JSON 字符串输入，在流式传输期间累积"""
     state: ToolCallState = ToolCallState.PENDING
-    """The tool call state
-    - 'pending': the initial state when the tool call hasn't been processed
-     by the permission system
-    - 'asking': the tool call is asking and waiting for user confirmation
-    - 'allowed': allowed by the permission system/user and waits for execution
-    - 'submitted': the tool call has been submitted for external execution
-     and is waiting for results event
+    """工具调用状态
 
-    Transitions
-    -----------
+    状态转换
+    --------
     pending
-      ├── permission DENY / input validation failed ──► finished
-      ├── permission ASK ──────────────────────────── ► asking
-      │       ├── user denied ───────────────────────► finished
-      │       └── user approved ─────────────────────► allowed
-      └── permission ALLOW ────────────────────────── ► allowed
+      ├── 权限拒绝 / 输入验证失败 ──► finished
+      ├── 权限询问 ────────────────── ► asking
+      │       ├── 用户拒绝 ──────────► finished
+      │       └── 用户批准 ──────────► allowed
+      └── 权限允许 ──────────────────► allowed
 
     allowed
-      ├── local tool  ── (execute) ─────────────────► finished
-      └── external tool ──────────────────────────── ► submitted
+      ├── 本地工具  ── (执行) ───────► finished
+      └── 外部工具 ──────────────────► submitted
 
     submitted
-      └── ExternalExecutionResultEvent received ─────► finished
+      └── 收到 ExternalExecutionResultEvent ──► finished
     """
     suggested_rules: list[PermissionRule] = Field(default_factory=list)
-    """The suggestions for this tool call when asking user, used to maintain
-    the suggestions across requests."""
+    """向用户询问时此工具调用的建议规则，用于在请求之间维护建议"""
 
 
 class ToolResultState(StrEnum):
-    """The tool result state."""
+    """工具结果状态枚举
+
+    定义工具执行结果的几种状态。
+    """
 
     SUCCESS = "success"
+    """成功：工具执行成功"""
     ERROR = "error"
+    """错误：工具执行失败"""
     INTERRUPTED = "interrupted"
+    """中断：工具执行被中断"""
     DENIED = "denied"
+    """拒绝：工具调用被权限系统拒绝"""
     RUNNING = "running"
+    """运行中：工具正在执行"""
 
 
 class ToolResultBlock(BaseModel):
-    """The tool result block."""
+    """工具结果内容块
+
+    存储工具执行的结果。
+    """
 
     model_config = ConfigDict(use_enum_values=True)
 
     type: Literal["tool_result"] = "tool_result"
-    """The type of the tool result block, which is always 'tool_result'."""
+    """内容块类型，固定为 'tool_result'"""
     id: str
-    """The unique identifier of the tool result block."""
+    """工具结果块的唯一标识符"""
     name: str
-    """The name of the tool."""
+    """工具名称"""
     output: str | List[TextBlock | DataBlock]
-    """The output of the tool, which can be a raw string of a list of
-    text and multimodal blocks."""
+    """工具输出，可以是原始字符串或文本/多模态块列表"""
     state: ToolResultState = ToolResultState.RUNNING
-    """The execution state of the tool."""
+    """工具执行状态"""
 
-
+# 内容块类型别名，包含所有可能的内容块类型
 ContentBlock: TypeAlias = (
     TextBlock
     | ThinkingBlock
@@ -195,6 +219,7 @@ ContentBlock: TypeAlias = (
     | DataBlock
 )
 
+# 内容块类型字符串别名
 ContentBlockTypes: TypeAlias = Literal[
     "text",
     "thinking",

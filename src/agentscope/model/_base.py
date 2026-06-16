@@ -1,5 +1,8 @@
 # -*- coding: utf-8 -*-
-"""The base class for the chat models."""
+"""聊天模型基类
+
+定义所有聊天模型的统一接口和基础功能。
+"""
 import asyncio
 import inspect
 import json
@@ -34,29 +37,35 @@ _TOOL_CHOICE_LITERAL_MODES = {"auto", "none", "required"}
 
 
 class ChatModelBase:
-    """The base class for chat models."""
+    """聊天模型基类
+
+    所有聊天模型的抽象基类，定义了统一的接口。
+    子类需要实现具体的 API 调用逻辑。
+    """
 
     class Parameters(BaseModel):
-        """Each subclass should implement this inner class to define its
-        parameters."""
+        """模型参数
+
+        每个子类应实现此内部类来定义其参数。
+        """
 
     credential: CredentialBase
-    """The API credential."""
+    """API 凭证"""
 
     model: str
-    """The model name."""
+    """模型名称"""
 
     stream: bool
-    """The enable stream output for the LLM output."""
+    """是否启用流式输出"""
 
     max_retries: int
-    """The maximum number of retries for the underlying API."""
+    """底层 API 的最大重试次数"""
 
     retry_delay: float
-    """Seconds to sleep between retry attempts."""
+    """重试尝试之间的等待秒数"""
 
     context_size: int
-    """The model context size that will be used in the context compression."""
+    """模型上下文大小，用于上下文压缩"""
 
     def __init__(
         self,
@@ -68,25 +77,29 @@ class ChatModelBase:
         retry_delay: float = 1.0,
         context_size: int = 32768,
     ) -> None:
-        """Initialize the chat model base.
+        """初始化聊天模型基类
 
         Args:
-            credential (CredentialBase):
-                The API credential.
-            model (`str`):
-                The model name.
-            parameters (`BaseModel`):
-                The model parameters.
-            stream (`bool`, defaults to `True`):
-                Whether to enable streaming output for the LLM.
-            max_retries (`int`, defaults to `3`):
-                The maximum number of retries for API calls. Only exceptions
-                listed in ``_get_retryable_exceptions()`` count against this
-                budget; other exceptions are raised immediately.
-            retry_delay (`float`, defaults to `1.0`):
-                Seconds to sleep between retry attempts.
-            context_size (`int`, defaults to `32768`):
-                The model context size used for context compression.
+            credential: API 凭证
+            model: 模型名称
+            parameters: 模型参数
+            stream: 是否启用 LLM 的流式输出，默认为 True
+            max_retries: API 调用的最大重试次数。只有
+                        ``_get_retryable_exceptions()`` 中列出的异常
+                        计入此预算；其他异常会立即抛出。默认为 3
+            retry_delay: 重试尝试之间的等待秒数，默认为 1.0
+            context_size: 用于上下文压缩的模型上下文大小，默认为 32768
+
+        Examples:
+            >>> from agentscope import ChatModelBase, Credential
+            >>> class MyModel(ChatModelBase):
+            ...     class Parameters(ChatModelBase.Parameters):
+            ...         pass
+            >>> model = MyModel(
+            ...     credential=Credential("api_key"),
+            ...     model="my-model",
+            ...     parameters=MyModel.Parameters(),
+            ... )
         """
         self.credential = credential
         self.model = model

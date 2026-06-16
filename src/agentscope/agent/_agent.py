@@ -1,5 +1,10 @@
 # -*- coding: utf-8 -*-
-"""The unified agent class in AgentScope library."""
+"""AgentScope 库中的统一 agent 类。
+
+本模块定义了 :class:`Agent` 类，它是 AgentScope 框架的核心，
+负责编排 ReAct（Reasoning-Acting）循环：接收输入、调用模型进行推理、
+执行工具调用，并通过事件流向外推送运行状态。
+"""
 import asyncio
 import inspect
 import uuid
@@ -88,11 +93,24 @@ from ..workspace import Offloader, WorkspaceBase
 if TYPE_CHECKING:
     from ..middleware import MiddlewareBase
 else:
+    # 运行时 MiddlewareBase 可能是任意类型，用 Any 兜底，
+    # 避免循环导入问题
     MiddlewareBase = Any
 
 
 class Agent:
-    """The agent class."""
+    """Agent 类 —— AgentScope 框架的核心执行单元。
+
+    每个 Agent 实例封装了一个完整的对话代理，包含：
+    - 系统提示词
+    - 聊天模型（LLM）
+    - 工具集（Toolkit）
+    - 中间件链
+    - 状态管理
+
+    通过 ReAct 循环实现：接收输入 → 推理（调用模型）→ 执行工具 → 循环，
+    直到任务完成或达到最大迭代次数。
+    """
 
     def __init__(
         self,
@@ -103,42 +121,37 @@ class Agent:
         middlewares: list[MiddlewareBase] | None = None,
         state: AgentState | None = None,
         offloader: Offloader | None = None,
-        # The agent configurations
+        # Agent 配置
         model_config: ModelConfig = ModelConfig(),
         context_config: ContextConfig = ContextConfig(),
         react_config: ReActConfig = ReActConfig(),
     ) -> None:
-        """Initialize the agent class in AgentScope.
+        """初始化 AgentScope 中的 agent 实例。
 
         Args:
-            name (`str`):
-                The agent identifier.
-            system_prompt (`str`):
-                The agent's system prompt. Additional instructions may be
-                appended to it dynamically during operation.
-            model (`ChatModelBase`):
-                The chat model/llm used for this agent.
-            toolkit (`Toolkit | None`, optional):
-                The toolkit used for registering tools, MCPs and skills as the
-                sole source.
-            middlewares (`list[MiddlewareBase] | None`):
-                Middlewares applied to the agent to modify its behavior
-                without altering its source code. Supported hook points
-                include: reply, reasoning, acting, model call, and system
-                prompt retrieval.
-            state (`AgentState`):
-                The agent state. A new state will be created if not provided.
-            offloader (`Offloader | None`, optional):
-                The context offloader. If provided, the compressed context and
-                tool result will be offloaded.
-            model_config (`ModelConfig`):
-                The additional chat model configuration including fallback
-                model and retries.
-            context_config (`CompressionConfig`):
-                The context config for context compression and tool result
-                compression.
-            react_config (`ReActConfig`):
-                The config for the reasoning-acting loop.
+            name:
+                agent 的唯一标识符
+            system_prompt:
+                agent 的系统提示词。运行过程中可能会动态追加额外指令
+            model:
+                该 agent 使用的聊天模型 / LLM
+            toolkit:
+                工具集，用于注册工具、MCP 和技能，作为唯一的工具来源
+            middlewares:
+                应用于 agent 的中间件列表，可在不修改源码的情况下修改
+                agent 行为。支持的钩子点包括：reply、reasoning、acting、
+                model call 和 system prompt 获取
+            state:
+                agent 的状态对象。如果未提供，会自动创建新的 AgentState
+            offloader:
+                上下文卸载器。如果提供，压缩后的上下文和工具结果将被
+                卸载到外部存储
+            model_config:
+                额外的聊天模型配置，包括 fallback 模型和重试次数
+            context_config:
+                上下文压缩和工具结果压缩的配置
+            react_config:
+                ReAct 推理-执行循环的配置
         """
         self.name = name
         self._system_prompt = system_prompt
@@ -149,21 +162,22 @@ class Agent:
         self.context_config = context_config
         self.react_config = react_config
 
-        # The permission engine
+        # 权限引擎 —— 基于 state 中的权限上下文进行工具调用权限判断
         self._engine = PermissionEngine(self.state.permission_context)
 
-        # The offloader/workspace
+        # 上下文卸载器 / 工作区
         self.offloader = offloader
 
         # ====================================================================
-        # The Tool-related logics
+        # 工具相关逻辑
         # ====================================================================
         self.toolkit = toolkit or Toolkit()
 
         # ====================================================================
-        # The Middleware-related attributes
+        # 中间件相关属性
         # ====================================================================
-        # Filter middlewares by implemented hooks (only once)
+        # 根据中间件实现的钩子方法进行分类（只在初始化时做一次），
+        # 避免后续每次调用都遍历整个中间件列表
         middlewares = middlewares or []
         self._reply_middlewares = [
             _ for _ in middlewares if _.is_implemented("on_reply")
@@ -185,7 +199,7 @@ class Agent:
         ]
 
     # =======================================================================
-    # Agent public methods
+    # Agent 公开方法
     # =======================================================================
 
     async def reply_stream(
@@ -196,15 +210,13 @@ class Agent:
         | ExternalExecutionResultEvent
         | None = None,
     ) -> AsyncGenerator[AgentEvent, None]:
-        """Reply to the given inputs and stream agent events.
+        """对给定输入进行回复，并以流式方式产出 agent 事件。
 
+        **注意**：
 
-        **NOTE**:
-
-        - If requiring outside interaction for multiple tool calls and only
-         receive partial confirmation or execution results, the agent won't
-         re-send the requiring events for the unconfirmed or unexecuted tool
-         calls.
+        - 如果多个工具调用需要外部交互（用户确认或外部执行），
+          且只收到了部分确认或执行结果，agent 不会重新发送那些
+          未被确认或未被执行的工具调用的事件。
         """
         try:
             async for chunk in self._reply(inputs=inputs):
@@ -221,24 +233,19 @@ class Agent:
         | ExternalExecutionResultEvent
         | None = None,
     ) -> Msg:
-        """Reply to the given inputs, consuming all streamed events.
+        """对给定输入进行回复，消费所有流式事件后返回最终消息。
 
         Args:
-            inputs (`Msg | list[Msg] | UserConfirmResultEvent | \
-            ExternalExecutionResultEvent | None`, optional):
-                The inputs that trigger this reply. It can be:
+            inputs:
+                触发本次回复的输入。可以是：
 
-                - a single `Msg` or a list of `Msg` objects to start a new
-                  reply,
-                - a `UserConfirmResultEvent` or
-                  `ExternalExecutionResultEvent` to continue from the
-                  outside interaction required by the previous reply,
-                - `None` if there is nothing new to feed in (e.g. just
-                  continue from the current state).
+                - 单个 ``Msg`` 或 ``Msg`` 列表，用于启动新的回复
+                - ``UserConfirmResultEvent`` 或 ``ExternalExecutionResultEvent``，
+                  用于继续上一次回复中需要外部交互的操作
+                - ``None``，表示没有新的输入（例如仅从当前状态继续）
 
         Returns:
-            `Msg`:
-                A final reply message.
+            最终的回复消息
         """
         try:
             final_msg: Msg | None = None
@@ -246,28 +253,25 @@ class Agent:
                 if isinstance(evt_or_msg, Msg):
                     final_msg = evt_or_msg
             if final_msg is None:
-                raise RuntimeError("Agent did not produce a final message.")
+                raise RuntimeError("Agent 未能生成最终消息。")
             return final_msg
         finally:
             pass
 
     async def observe(self, msgs: Msg | list[Msg] | None = None) -> None:
-        """Receive external observation message(s) and save them into
-        context."""
+        """接收外部观察消息并将其保存到上下文中。"""
         await self._handle_incoming_messages(msgs)
 
     async def compress_context(
         self,
         context_config: ContextConfig | None = None,
     ) -> None:
-        """Compress the agent's context if the token count exceeds the
-        threshold.
+        """当 token 数超过阈值时压缩 agent 的上下文。
 
         Args:
-            context_config (`ContextConfig | None`, optional):
-                If provided, compress the context with the given context
-                config. Otherwise, use the default context config in the
-                agent.
+            context_config:
+                如果提供，则使用该配置进行压缩；否则使用 agent 默认的
+                上下文压缩配置
         """
         if not self._compress_context_middlewares:
             await self._compress_context_impl(context_config=context_config)
@@ -277,8 +281,9 @@ class Agent:
                 index: int = 0,
                 context_config: ContextConfig | None = context_config,
             ) -> None:
-                """Execute the compress_context middleware chain."""
+                """执行 compress_context 中间件链。"""
                 if index >= len(self._compress_context_middlewares):
+                    # 中间件链执行完毕，调用实际实现
                     await self._compress_context_impl(
                         context_config=context_config,
                     )
@@ -301,48 +306,48 @@ class Agent:
         self,
         context_config: ContextConfig | None = None,
     ) -> None:
-        """Compress the agent's context if the token count exceeds the
-        threshold.
+        """上下文压缩的实际实现 —— 当 token 数超过阈值时压缩上下文。
+
+        压缩策略：
+        1. 计算当前 token 数，判断是否超过触发阈值
+        2. 将上下文按比例拆分为"待压缩"和"保留"两部分
+        3. 调用模型生成压缩后的摘要（结构化输出）
+        4. 用摘要替换被压缩的消息，保留最近的消息
 
         Args:
-            context_config (`ContextConfig | None`, optional):
-                If provided, compress the context with the given context
-                config. Otherwise, use the default context config in the
-                agent.
+            context_config:
+                如果提供，则使用该配置进行压缩；否则使用 agent 默认的配置
         """
         cfg: ContextConfig = context_config or self.context_config
 
-        # Count the current tokens
+        # 计算当前 token 数
         kwargs = await self._prepare_model_input()
         estimated_tokens = await self.model.count_tokens(**kwargs)
 
-        # Skip if no compression is needed
+        # 如果未超过阈值，跳过压缩
         threshold = cfg.trigger_ratio * self.model.context_size
         if estimated_tokens < threshold:
             return
 
         logger.info(
-            "[AGENT %s]: Current token count %d exceeds the threshold %d, "
-            "activating compression.",
+            "[AGENT %s]: 当前 token 数 %d 超过阈值 %d，启动压缩。",
             self.name,
             int(estimated_tokens),
             int(threshold),
         )
 
         if len(self.state.context) == 0:
-            # The system prompt and the summary (if exists) exceeds the
-            # threshold, which cannot be compressed, raise the error to the
-            # developer!
+            # 系统提示词和摘要（如果存在）本身就超过了阈值，
+            # 这种情况无法压缩，直接抛出错误给开发者
             suffix = ""
             if self.state.summary:
-                suffix = "and the compression summary "
+                suffix = "和压缩摘要 "
             raise RuntimeError(
-                f"The system prompt {suffix}exceed(s) the compression "
-                f"threshold ({threshold} tokens), cannot be compressed.",
+                f"系统提示词 {suffix}超过了压缩阈值（{threshold} tokens），"
+                f"无法压缩。",
             )
 
-        # Split the context into the ones to be compressed, and the others to
-        # be reserved
+        # 将上下文拆分为"待压缩"和"保留"两部分
         tools = kwargs.get("tools", [])
         (
             msgs_to_compress,
@@ -353,12 +358,11 @@ class Agent:
         )
 
         if len(msgs_to_compress) == 0:
-            # The reserve ratio is too large so that although it exceeds the
-            # trigger threshold, the context to be compressed is empty
-            # Fallback by lowering the reserve ratio to compress more context.
+            # 保留比例太大导致虽然超过了触发阈值，但没有消息可压缩
+            # 回退：降低保留比例以压缩更多上下文
             logger.warning(
-                "The reserve ratio %.2f is too large to compress any context."
-                "Lower the reserve ratio to 0 as a fallback.",
+                "保留比例 %.2f 太大，无法压缩任何上下文。"
+                "将保留比例降为 0 作为回退方案。",
                 cfg.reserve_ratio,
             )
             (
@@ -369,11 +373,10 @@ class Agent:
                 tools,
             )
 
-            # The msgs to be compressed cannot be empty here, unless the
-            # system prompt and summary (if any) already exceed the context
-            # length, which we have handled before.
+            # 此处待压缩消息不可能为空，除非系统提示词和摘要
+            # 已经超过了上下文长度，这种情况前面已经处理过了
 
-        # Prepare the messages to compress
+        # 准备压缩所用的消息
         msgs_system = [
             SystemMsg(
                 name="system",
@@ -391,16 +394,14 @@ class Agent:
             ]
         )
 
-        # The compression prompt may exceed the context length, here we mark
-        # the overflow by a bool flag
+        # 压缩提示词本身可能超出上下文长度，这里用 bool 标记溢出
         compression_tool_schema = [
             {
                 "type": "function",
                 "function": {
                     "name": "generate_structured_output",
-                    "description": "Call this function to generate "
-                    "structured output required by "
-                    "the user.",
+                    "description": "调用此函数以生成用户所需的"
+                    "结构化输出。",
                     "parameters": cfg.summary_schema,
                 },
             },
@@ -412,14 +413,13 @@ class Agent:
         )
         if estimated_compression_tokens > self.model.context_size:
             logger.warning(
-                "The current context length exceeds the model's context "
-                "length (%d tokens), the compression maybe failed due to "
-                "insufficient reserved context for compression.",
+                "当前上下文长度超过了模型的上下文长度（%d tokens），"
+                "压缩可能因预留空间不足而失败。",
                 self.model.context_size,
             )
             context_overflow = True
 
-        # Compress the messages
+        # 调用模型生成压缩摘要
         try:
             res = await self.model.generate_structured_output(
                 messages=messages,
@@ -429,9 +429,8 @@ class Agent:
         except Exception as e:
             if context_overflow:
                 logger.warning(
-                    "Failed to compress context, which may be caused by "
-                    "insufficient reserved context for compression. "
-                    "Trying to compress by removing the oldest context.",
+                    "压缩上下文失败，可能是预留空间不足导致。"
+                    "尝试移除最旧的上下文后重新压缩。",
                 )
                 for i in range(1, len(msgs_to_compress) + 1):
                     messages = (
@@ -450,8 +449,8 @@ class Agent:
                             compression_tool_schema,
                         )
                     )
-                    # Considering trigger_ratio <= 0.9, at least reserve 10%
-                    # tokens for compression response
+                    # trigger_ratio <= 0.9，至少预留 10% 的 token 给
+                    # 压缩响应
                     if (
                         estimated_compression_tokens
                         < self.model.context_size * cfg.trigger_ratio
@@ -466,32 +465,34 @@ class Agent:
             else:
                 raise e from None
 
-        # Update the summary
+        # 更新摘要
         self.state.summary = cfg.summary_template.format(**res.content)
 
         if self.offloader:
+            # 将被压缩的上下文卸载到外部存储
             path = await self.offloader.offload_context(
                 self.state.session_id,
                 msgs=msgs_to_compress,
             )
 
             self.state.summary += (
-                f"\n<system-reminder>The compressed context is offloaded to "
-                f"'{path}', you can refer to it when needed.</system-reminder>"
+                f"\n<system-reminder>被压缩的上下文已卸载到 "
+                f"'{path}'，你可以根据需要引用它。</system-reminder>"
             )
 
+        # 清理不再需要的 Read 缓存
         await self._clear_unreserved_read_cache(msgs_to_reserve)
 
-        # Update the context
+        # 更新上下文为保留的消息
         self.state.context = msgs_to_reserve
 
         logger.info(
-            "[AGENT %s]: The context compression finished.",
+            "[AGENT %s]: 上下文压缩完成。",
             self.name,
         )
 
     # ======================================================================
-    # Agent core methods, including _reply, _reasoning, _acting, etc.
+    # Agent 核心方法，包括 _reply、_reasoning、_acting 等
     # ======================================================================
 
     async def _reply(
@@ -502,7 +503,11 @@ class Agent:
         | ExternalExecutionResultEvent
         | None = None,
     ) -> AsyncGenerator[AgentEvent | Msg, None]:
-        """Reply entry point (maybe wrapped by middleware)."""
+        """回复入口点（可能被中间件包装）。
+
+        如果注册了 on_reply 中间件，按链式顺序依次调用；
+        否则直接执行 _reply_impl。
+        """
         if not self._reply_middlewares:
             async for item in self._reply_impl(inputs=inputs):
                 yield item
@@ -516,7 +521,9 @@ class Agent:
                 | ExternalExecutionResultEvent
                 | None = inputs,
             ) -> AsyncGenerator[AgentEvent | Msg, None]:
+                """递归执行 on_reply 中间件链。"""
                 if index >= len(self._reply_middlewares):
+                    # 链尾：执行实际逻辑
                     async for item in self._reply_impl(inputs=inputs):
                         yield item
                 else:
@@ -547,8 +554,19 @@ class Agent:
         | ExternalExecutionResultEvent
         | None = None,
     ) -> AsyncGenerator[AgentEvent | Msg, None]:
-        """Core reply logic."""
-        # Dispatch the unified inputs by type into the legacy local variables
+        """回复的核心逻辑 —— ReAct 循环的主体。
+
+        流程概览：
+        1. 检查输入（事件 vs 新消息）
+        2. 处理外部事件或保存新消息到上下文
+        3. 进入 ReAct 循环：推理 → 工具调用批处理 → 循环
+        4. 达到最大迭代次数时退出
+
+        Args:
+            inputs:
+                触发本次回复的输入。可以是 Msg 列表、外部事件或 None
+        """
+        # 将统一输入按类型分发到局部变量
         event: (UserConfirmResultEvent | ExternalExecutionResultEvent | None)
         msgs: Msg | list[Msg] | None
         if isinstance(
@@ -562,23 +580,24 @@ class Agent:
             msgs = inputs
 
         # ===================================================================
-        # Step 1: Checking agent input:
-        #  - if incoming event and agent is waiting for an event
-        #  - if event is None and agent is not waiting for an event
+        # 步骤 1：检查 agent 输入
+        #  - 如果有传入事件，检查 agent 是否正在等待该事件
+        #  - 如果事件为 None，检查 agent 是否不处于等待状态
         # ===================================================================
         is_awaiting = await self._check_incoming_event(event)
 
         # ===================================================================
-        # Step 2: Handling agent event if applicable
-        #  - yield tool result events for the denied tool calls, or
-        #  - update the reply state as a new reply process
+        # 步骤 2：处理外部事件（如果适用）
+        #  - 对于被拒绝的工具调用，产出工具结果事件
+        #  - 或者更新回复状态，开始新的回复流程
         # ===================================================================
         if is_awaiting:
             async for evt in self._handle_incoming_event(event):
                 yield evt
         else:
+            # 将新消息保存到上下文
             await self._handle_incoming_messages(msgs)
-            # Update the context with the incoming message and state
+            # 为新一轮回复重置 reply_id 和迭代计数
             self.state.reply_id = uuid.uuid4().hex
             self.state.cur_iter = 0
 
@@ -589,12 +608,12 @@ class Agent:
             )
 
         # ===================================================================
-        # Step 3: Enter the reasoning-acting loop until reaching max_iters or
-        #  no more tool calls to execute
+        # 步骤 3：进入 ReAct 推理-执行循环，直到达到 max_iters 或
+        #  没有更多工具调用需要执行
         # ===================================================================
         while self.state.cur_iter < self.react_config.max_iters:
             # ===============================================================
-            # Step 3.1:
+            # 步骤 3.1：检查下一步动作 —— 退出 / 推理 / 执行
             # ===============================================================
             action, data = self._check_next_action()
             if action == "exit" and isinstance(data, Msg):
@@ -602,15 +621,14 @@ class Agent:
                 return
 
             # ===============================================================
-            # Step 3.2: Execute reasoning if no more tools to be executed
+            # 步骤 3.2：如果没有待执行的工具，则进行推理
             # ===============================================================
             if action == "reasoning":
-                # Compressed the memory if needed before reasoning
+                # 推理前先检查是否需要压缩上下文
                 await self.compress_context()
-                # Perform reasoning
+                # 执行推理（调用模型）
                 async for evt in self._reasoning():
-                    # Exit the loop when no tool calls generated and the reply
-                    # message is generated
+                    # 如果模型没有生成工具调用，直接返回回复消息
                     if isinstance(evt, Msg):
                         yield ReplyEndEvent(
                             session_id=self.state.session_id,
@@ -621,9 +639,9 @@ class Agent:
                     yield evt
 
             # ===============================================================
-            # Step 3.3: Getting batches of tool calls to be executed
-            #  - If not, finish the loop by yielding RunFinishedEvent and exit
-            #  - Otherwise, execute by batch and continue the loop
+            # 步骤 3.3：获取待执行的工具调用批次
+            #  - 如果没有待执行的工具调用，结束循环
+            #  - 否则按批次执行，然后继续循环
             # ===============================================================
             for batch in await self._batch_tool_calls():
                 if batch.type == "sequential":
@@ -638,7 +656,7 @@ class Agent:
 
                 else:
                     raise ValueError(
-                        f"Invalid batch type: {batch.type}",
+                        f"无效的批次类型: {batch.type}",
                     )
 
                 break_execution = False
@@ -651,41 +669,37 @@ class Agent:
                             RequireExternalExecutionEvent,
                         ),
                     ):
+                        # 需要外部交互时中断后续批次的执行
                         break_execution = True
 
-                # If it requires outside interaction stop executing the next
-                # batch and wait for outside trigger events
+                # 如果需要外部交互，停止执行后续批次，
+                # 产出中间消息供外部处理
                 if break_execution:
-                    # Yield a Msg object for outside handling
                     yield AssistantMsg(
                         id=self.state.reply_id,
                         name=self.name,
-                        content="Waiting for tool calls to be confirmed or "
-                        "executed from outside ...",
+                        content="等待工具调用被确认或从外部执行 ...",
                     )
 
                     return
 
-            # Update the iteration count after each round of reasoning-acting
+            # 每轮推理-执行完成后，迭代计数加一
             self.state.cur_iter += 1
 
         # ===================================================================
-        # Step 4: Handling the max iteration executed
+        # 步骤 4：处理达到最大迭代次数的情况
         # ===================================================================
         yield ExceedMaxItersEvent(
             reply_id=self.state.reply_id,
             name=self.name,
         )
         logger.warning(
-            "Agent %s exceeds the max iteration numbers %d. "
-            "Stop the react loop.",
+            "Agent %s 超过了最大迭代次数 %d。停止 ReAct 循环。",
             self.name,
             self.react_config.max_iters,
         )
 
-        # Mirror the normal-exit path so subscribers (e.g. SSE clients
-        # waiting on a terminal event) don't hang when the loop bails
-        # out on max_iters.
+        # 镜像正常退出路径，保证 SSE 等订阅方不会挂起
         yield ReplyEndEvent(
             session_id=self.state.session_id,
             reply_id=self.state.reply_id,
@@ -694,8 +708,7 @@ class Agent:
         yield AssistantMsg(
             id=self.state.reply_id,
             name=self.name,
-            content="Executed maximum iterations of reasoning-acting loop"
-            "without finishing the task.",
+            content="已执行最大迭代次数的推理-执行循环，但未完成任务。",
         )
 
     async def _reasoning(
@@ -719,7 +732,11 @@ class Agent:
         | Msg,
         None,
     ]:
-        """Reasoning entry point (maybe wrapped by middleware)."""
+        """推理入口点（可能被中间件包装）。
+
+        如果注册了 on_reasoning 中间件，按链式顺序调用；
+        否则直接执行 _reasoning_impl。
+        """
         if not self._reasoning_middlewares:
             async for item in self._reasoning_impl(tool_choice=tool_choice):
                 yield item
@@ -729,6 +746,7 @@ class Agent:
                 index: int = 0,
                 tool_choice: ToolChoice = tool_choice,
             ) -> AsyncGenerator:
+                """递归执行 on_reasoning 中间件链。"""
                 if index >= len(self._reasoning_middlewares):
                     async for item in self._reasoning_impl(
                         tool_choice=tool_choice,
@@ -773,35 +791,48 @@ class Agent:
         | Msg,
         None,
     ]:
-        """Core reasoning logic. Yields chunks with is_last flag."""
+        """推理的核心实现 —— 调用模型并产出流式事件。
 
+        流程：
+        1. 发送 ModelCallStartEvent
+        2. 准备模型输入（消息 + 工具 schema）
+        3. 调用模型（支持流式和非流式）
+        4. 将模型响应转换为事件流
+        5. 如果模型未生成工具调用，产出 AssistantMsg 作为最终结果
+
+        Args:
+            tool_choice:
+                可选的工具选择策略，用于控制模型的工具调用行为
+        """
+
+        # 发送模型调用开始事件
         yield ModelCallStartEvent(
             reply_id=self.state.reply_id,
             model_name=self.model.model,
         )
 
-        # Get the input arguments for the chat model, including messages and
-        # tools
+        # 准备聊天模型的输入参数（消息列表和工具列表）
         kwargs = await self._prepare_model_input()
 
-        # Call the chat model
+        # 调用聊天模型
         res = await self._call_model(
             tool_choice=tool_choice,
             **kwargs,
         )
 
+        # 追踪各内容块的 ID，用于生成正确的 start/delta/end 事件序列
         block_ids: dict = {"text": None, "thinking": None, "tools": []}
         completed_response: ChatResponse | None = None
 
-        # Check if res is an async generator (streaming response)
+        # 检查是否为流式响应（async generator）
         if inspect.isasyncgen(res):
             async for chunk in res:
-                # Save the last chunk with completed response
+                # 最后一个 chunk 包含完整响应（含 usage 等元信息）
                 if chunk.is_last:
                     completed_response = chunk
 
                 else:
-                    # Convert the chunk into events
+                    # 将流式 chunk 转换为事件
                     async for evt in self._convert_chat_response_to_event(
                         block_ids,
                         chunk,
@@ -809,6 +840,7 @@ class Agent:
                         yield evt
 
         elif isinstance(res, ChatResponse):
+            # 非流式响应：直接使用完整响应
             completed_response = res
             async for evt in self._convert_chat_response_to_event(
                 block_ids,
@@ -816,7 +848,7 @@ class Agent:
             ):
                 yield evt
 
-        # Send the ended events for the remaining active blocks
+        # 发送剩余活跃内容块的结束事件
         if block_ids["text"] is not None:
             yield TextBlockEndEvent(
                 reply_id=self.state.reply_id,
@@ -833,7 +865,7 @@ class Agent:
                 tool_call_id=tool_call_id,
             )
 
-        # Send the model call ended event with usage if available
+        # 发送模型调用结束事件（含 token 用量信息）
         yield ModelCallEndEvent(
             reply_id=self.state.reply_id,
             input_tokens=completed_response.usage.input_tokens
@@ -844,12 +876,13 @@ class Agent:
             else 0,
         )
 
+        # 将模型响应保存到上下文
         self._save_to_context(
             list(completed_response.content),
             completed_response.usage,
         )
 
-        # If no tool call is generated, return the final message directly
+        # 如果模型没有生成工具调用，直接返回最终消息
         if not any(
             isinstance(_, ToolCallBlock) for _ in completed_response.content
         ):
@@ -873,89 +906,88 @@ class Agent:
         self,
         event: UserConfirmResultEvent | ExternalExecutionResultEvent | None,
     ) -> bool:
-        """Check if the agent is waiting for the incoming event, if no, raise
-        error.
+        """检查 agent 是否正在等待传入的事件，如果不匹配则抛出错误。
+
+        该方法会检查上下文中最新的 assistant 消息中的工具调用状态：
+        - state=ASKING：等待用户确认
+        - state=SUBMITTED 且无对应 tool_result：等待外部执行结果
 
         Args:
-            event (`UserConfirmResultEvent | ExternalExecutionResultEvent \
-            | None`):
-                The incoming event to be checked.
+            event:
+                待检查的传入事件
 
         Raises:
-            `ValueError`:
-                If the agent is not waiting for the incoming event, or the
-                event is not valid.
+            ValueError:
+                如果 agent 不需要等待事件但收到了事件，
+                或者事件中的工具调用 ID 与等待的不匹配
 
         Returns:
-            `bool`:
-                If the agent is waiting for the incoming event, that means
-                this reply calling continues from the previous one. If not,
-                the reply id and iteration count should be updated for the new
-                reply.
+            如果 agent 正在等待该事件（即本次调用是上一次回复的继续），
+            返回 True；否则返回 False，表示需要开启新的回复流程
         """
         awaiting_confirmations = []
         awaiting_external_executions = []
 
         last_msg = self._get_last_msg()
         if last_msg:
-            # The completed tool call ids
+            # 已完成的工具结果 ID 集合
             tool_result_ids = [
                 _.id for _ in last_msg.get_content_blocks("tool_result")
             ]
 
             for tool_call in last_msg.get_content_blocks("tool_call"):
                 if tool_call.state == ToolCallState.ASKING:
+                    # 等待用户确认
                     awaiting_confirmations.append(tool_call.id)
                 elif (
                     tool_call.state == ToolCallState.SUBMITTED
                     and tool_call.id not in tool_result_ids
                 ):
-                    # submitted but no result yet, i.e. external execution
+                    # 已提交但还没有结果，即等待外部执行
                     awaiting_external_executions.append(tool_call.id)
 
-        # No incoming event but needed
+        # 需要等待事件但没有收到
         if event is None and (
             awaiting_confirmations or awaiting_external_executions
         ):
             raise ValueError(
-                f"Agent is waiting for {len(awaiting_confirmations)} tool "
-                f"calls and external execution results for "
-                f"{len(awaiting_external_executions)} tool calls, "
-                f"but received no event.",
+                f"Agent 正在等待 {len(awaiting_confirmations)} 个工具调用"
+                f"的用户确认和 {len(awaiting_external_executions)} 个"
+                f"工具调用的外部执行结果，但没有收到事件。",
             )
 
         if isinstance(event, UserConfirmResultEvent):
             if not awaiting_confirmations:
                 raise ValueError(
-                    f"Agent is not waiting for user confirmation, "
-                    f"but received UserConfirmResultEvent: {event}",
+                    f"Agent 没有在等待用户确认，"
+                    f"但收到了 UserConfirmResultEvent: {event}",
                 )
 
-            # Given event, required but not match
+            # 检查事件中包含的工具调用 ID 是否与等待的匹配
             extra_ids = set(
                 _.tool_call.id for _ in event.confirm_results
             ) - set(awaiting_confirmations)
             if extra_ids:
                 raise ValueError(
-                    f"Received UserConfirmResultEvent with tool call ids "
-                    f"{extra_ids} that are not waiting for confirmation.",
+                    f"收到的 UserConfirmResultEvent 包含不在等待确认列表"
+                    f"中的工具调用 ID: {extra_ids}",
                 )
 
         if isinstance(event, ExternalExecutionResultEvent):
             if not awaiting_external_executions:
                 raise ValueError(
-                    f"Agent is not waiting for external execution result, "
-                    f"but received ExternalExecutionResultEvent: {event}",
+                    f"Agent 没有在等待外部执行结果，"
+                    f"但收到了 ExternalExecutionResultEvent: {event}",
                 )
 
+            # 检查事件中包含的工具结果 ID 是否与等待的匹配
             extra_ids = set(_.id for _ in event.execution_results) - set(
                 awaiting_external_executions,
             )
             if extra_ids:
                 raise ValueError(
-                    f"Received ExternalExecutionResultEvent with tool call "
-                    f"ids {extra_ids} that are not waiting for external "
-                    f"execution results.",
+                    f"收到的 ExternalExecutionResultEvent 包含不在等待"
+                    f"列表中的工具调用 ID: {extra_ids}",
                 )
 
         return event is not None
@@ -970,31 +1002,30 @@ class Agent:
         | ToolResultEndEvent,
         None,
     ]:
-        """Handle the incoming event and update the context accordingly.
+        """处理传入的外部事件并更新上下文。
+
+        支持两种事件类型：
+        - UserConfirmResultEvent：处理用户对工具调用的确认/拒绝
+        - ExternalExecutionResultEvent：处理外部执行返回的工具结果
 
         Args:
-            event (`UserConfirmResultEvent | ExternalExecutionResultEvent \
-            | None`):
-                The incoming event to be handled.
+            event:
+                待处理的传入事件
 
         Yields:
-            `ToolResultStartEvent \
-            | ToolResultTextDeltaEvent \
-            | ToolResultDataDeltaEvent \
-            | ToolResultEndEvent`:
-                The events generated during the handling of the incoming event.
+            处理过程中生成的事件（工具结果的各种事件）
         """
-        # Return directly if no event
+        # 没有事件或上下文为空，直接返回
         if event is None or len(self.state.context) == 0:
             return
 
         if isinstance(event, UserConfirmResultEvent):
-            # The confirmed tool calls
+            # 构建已确认工具调用的快速查找字典
             confirmed_tool_calls = {
                 _.tool_call.id: _ for _ in event.confirm_results
             }
 
-            # Update the state with the confirmed tool calls
+            # 遍历最新消息中的工具调用，更新状态
             last_msg = self.state.context[-1]
             for tool_call in last_msg.get_content_blocks("tool_call"):
                 if len(confirmed_tool_calls) == 0:
@@ -1003,40 +1034,39 @@ class Agent:
                 if tool_call.id in confirmed_tool_calls:
                     confirmation = confirmed_tool_calls[tool_call.id]
                     if confirmation.confirmed:
-                        # Update state and wait for execution in the next step
+                        # 用户确认：更新状态为 ALLOWED，等待下一步执行
                         self._update_tool_call_state(
                             tool_call.id,
                             ToolCallState.ALLOWED,
                         )
 
-                        # Update name and  input in case user modification is
-                        # allowed
+                        # 如果允许用户修改，更新工具名称和输入参数
                         tool_call.name = confirmation.tool_call.name
                         tool_call.input = confirmation.tool_call.input
 
-                        # Update the permission rule if accepted
+                        # 如果用户接受了建议的权限规则，添加到引擎中
                         if confirmation.rules:
                             for rule in confirmation.rules:
                                 self._engine.add_rule(rule)
 
                     else:
-                        # Update the state to deny and handling
+                        # 用户拒绝：产出错误结果事件
                         async for evt in self._handle_error_tool_call(
                             tool_call,
                             message=(
-                                "<system-reminder>The execution of tool "
-                                f'"{tool_call.name}" is denied by user!'
+                                "<system-reminder>工具 "
+                                f'"{tool_call.name}" 的执行被用户拒绝！'
                                 "</system-reminder>"
                             ),
                             state=ToolResultState.DENIED,
                         ):
                             yield evt
 
-                    # Delete for quick lookup and later processing
+                    # 从待处理列表中移除
                     confirmed_tool_calls.pop(tool_call.id)
 
         elif isinstance(event, ExternalExecutionResultEvent):
-            # Directly append the execution results into context
+            # 直接将外部执行结果追加到上下文
             for tool_result in event.execution_results:
                 async for evt in self._convert_tool_chunk_to_event(
                     tool_result.id,
@@ -1052,21 +1082,33 @@ class Agent:
 
                 self._save_to_context([tool_result])
 
-                # Update the state according to the execution result state
+                # 更新工具调用状态为已完成
                 self._update_tool_call_state(
                     tool_result.id,
                     ToolCallState.FINISHED,
                 )
 
         else:
-            raise ValueError(f"Invalid event type: {event}")
+            raise ValueError(f"无效的事件类型: {event}")
 
     async def _handle_incoming_messages(
         self,
         msgs: Msg | list[Msg] | None,
     ) -> None:
-        """Check and handle the incoming messages before the reasoning-acting
-        loop."""
+        """在推理-执行循环开始前检查并处理传入的消息。
+
+        校验规则：
+        - 消息必须是 user 或 assistant 角色
+        - 不能包含 tool_call、tool_result 或 thinking 内容块
+
+        Args:
+            msgs:
+                待处理的传入消息
+
+        Raises:
+            ValueError:
+                如果消息不符合上述规则
+        """
         if msgs:
             copied_msgs: list = deepcopy(msgs)
             if isinstance(copied_msgs, Msg):
@@ -1080,31 +1122,34 @@ class Agent:
                     )
                 ):
                     raise ValueError(
-                        f"Invalid message in the input: {msg}. "
-                        f"The message should be a Msg object with "
-                        f"role 'user' or 'assistant', "
-                        f"and should not contain tool calls, "
-                        f"tool results or thinking blocks.",
+                        f"输入中的消息无效: {msg}。"
+                        f"消息必须是 Msg 对象，角色为 'user' 或 'assistant'，"
+                        f"且不能包含工具调用、工具结果或思考块。",
                     )
 
                 self.state.context.append(msg)
 
     async def _batch_tool_calls(self) -> list[_ToolCallBatch]:
-        """Batch the tool calls into a sequence of batches that should be
-        executed **sequentially** or **concurrently** according to the tool
-        properties `is_concurrency_safe` and `is_read_only`.
+        """将工具调用分成若干个按顺序执行或并发执行的批次。
+
+        分批规则基于工具的 ``is_concurrency_safe`` 和 ``is_read_only`` 属性：
+        - 并发安全的工具归入 "concurrent" 批次
+        - 非并发安全的工具归入 "sequential" 批次
+        - 未注册或不可用的工具视为并发安全（因为它们不会产生副作用并阻塞执行）
+
+        Returns:
+            ToolCallBatch 列表，每个批次指定了执行类型和包含的工具调用
         """
-        # All tool calls that haven't the corresponding results in the context
+        # 获取所有尚未有对应结果且状态为 PENDING/ALLOWED 的工具调用
         tool_calls = self._get_executable_tool_calls()
 
-        # Batch the tool calls according to whether they can be executed
-        # concurrently or not
+        # 根据工具是否支持并发执行进行分批
         batches: list[_ToolCallBatch] = []
         for tool_call in tool_calls:
             tool = await self.toolkit.get_tool(tool_call.name)
 
-            # Treat unregistered or unavailable tools as concurrent tools since
-            # it will not generate side effects and be blocked with acting
+            # 未注册或不可用的工具视为并发安全的，
+            # 因为它们不会产生副作用
             if tool is None or tool.is_concurrency_safe:
                 if len(batches) == 0 or batches[-1].type != "concurrent":
                     batches.append(
@@ -1140,24 +1185,17 @@ class Agent:
         | ToolResultEndEvent,
         None,
     ]:
-        """Execute the given tool calls sequentially and yield the events.
+        """顺序执行给定的工具调用并产出事件。
 
-        If "RequireUserConfirmEvent" or "RequireExternalExecutionEvent" is
-        yielded during the execution, the execution will be paused in the
-        sequential mode and wait for the outside trigger events.
+        在顺序模式下，如果执行过程中产出了 RequireUserConfirmEvent 或
+        RequireExternalExecutionEvent，执行会立即暂停，等待外部触发事件。
 
         Args:
-            tool_calls (`list[ToolCallBlock]`):
-                The tool calls to be executed sequentially.
+            tool_calls:
+                待顺序执行的工具调用列表
 
         Yields:
-            `RequireUserConfirmEvent \
-            | RequireExternalExecutionEvent \
-            | ToolResultStartEvent \
-            | ToolResultTextDeltaEvent \
-            | ToolResultDataDeltaEvent \
-            | ToolResultEndEvent`:
-                The events generated during the execution of the tool calls.
+            工具调用执行过程中生成的事件
         """
         break_execution = False
         for tool_call in tool_calls:
@@ -1170,6 +1208,7 @@ class Agent:
                         RequireExternalExecutionEvent,
                     ),
                 ):
+                    # 遇到需要外部交互的工具调用时中断执行
                     break_execution = True
                     break
             if break_execution:
@@ -1187,79 +1226,66 @@ class Agent:
         | ToolResultEndEvent,
         None,
     ]:
-        """Execute the given tool calls concurrently and yield the events.
+        """并发执行给定的工具调用并产出事件。
 
-        All tool calls are executed concurrently. If one or more tool calls
-        fail, the remaining ones are **not** cancelled and will run to
-        completion. After all tool calls finish, every exception is collected
-        and re-raised together as an :py:exc:`ExceptionGroup` so the caller
-        can inspect each failure individually.
+        所有工具调用会同时执行。如果其中一个或多个失败，其余的工具调用
+        **不会**被取消，会继续运行到完成。所有工具调用完成后，所有异常
+        会被收集为 :py:exc:`ExceptionGroup` 一起抛出，以便调用方逐个检查
+        每个失败。
 
-        The event stream is guaranteed to be complete: the loop exits only
-        after a sentinel value placed by the gather task is received, which
-        means every ``queue.put`` from every worker has already finished
-        before the generator returns.
+        事件流保证完整：循环只有在收到 gather 任务放置的哨兵值后才会退出，
+        这意味着在生成器返回之前，所有 worker 的 ``queue.put`` 都已经完成。
 
         Args:
-            tool_calls (`list[ToolCallBlock]`):
-                The tool calls to be executed concurrently.
+            tool_calls:
+                待并发执行的工具调用列表
 
         Yields:
-            `RequireUserConfirmEvent \
-            | RequireExternalExecutionEvent \
-            | ToolResultStartEvent \
-            | ToolResultTextDeltaEvent \
-            | ToolResultDataDeltaEvent \
-            | ToolResultEndEvent`:
-                The events generated during the execution of the tool calls.
+            工具调用执行过程中生成的事件
 
         Raises:
-            `ExceptionGroup`:
-                Raised after all tool calls finish when one or more of them
-                raised an exception. Each individual exception is included in
-                the group.
+            ExceptionGroup:
+                当至少一个工具调用抛出异常时，在所有调用完成后抛出
         """
-        # A sentinel object that signals all worker tasks have finished and
-        # all events have already been put into the queue.
+        # 哨兵对象，用于标记所有 worker 任务已完成且所有事件已入队
         sentinel = object()
 
-        # Create a queue to collect events from all concurrent workers.
+        # 创建异步队列，收集所有并发 worker 的事件
         queue: Queue = Queue()
 
         async def _run_all() -> list[BaseException | None]:
-            """Run all tool calls concurrently and push the sentinel when done.
+            """并发运行所有工具调用，完成后推送哨兵值。
 
             Returns:
-                `list[BaseException | None]`:
-                    One entry per tool call. Each entry is either ``None``
-                    (success) or the exception raised by that tool call.
+                每个工具调用对应一个元素，None 表示成功，
+                Exception 表示该工具调用抛出的异常
             """
-            # return_exceptions=True keeps all tasks running even when some
-            # fail, and returns exceptions as values instead of re-raising.
+            # return_exceptions=True 确保即使部分任务失败，
+            # 其余任务仍继续运行，异常作为返回值而非重新抛出
             results = await asyncio.gather(
                 *[self._into_queue(tc, queue) for tc in tool_calls],
                 return_exceptions=True,
             )
-            # The sentinel is placed AFTER gather returns, which guarantees
-            # that every queue.put inside _into_queue has already completed.
+            # 哨兵在 gather 返回后才放置，保证 _into_queue 中的
+            # 所有 queue.put 都已经完成
             await queue.put(sentinel)
             return results  # type: ignore[return-value]
 
         gather_task = asyncio.create_task(_run_all())
 
-        # Drain the queue until the sentinel is encountered.
+        # 从队列中消费事件，直到遇到哨兵值
         while True:
             event = await queue.get()
             if event is sentinel:
                 break
             yield event
 
-        # All tasks are done at this point; collect and re-raise exceptions.
+        # 所有任务完成后，收集并重新抛出异常
         results = await gather_task
         exceptions = [r for r in results if isinstance(r, Exception)]
         if exceptions:
             raise ExceptionGroup(
-                "One or more tool calls raised an exception",
+                "一个或多个工具调用抛出了异常",
                 exceptions,
             )
 
@@ -1268,14 +1294,16 @@ class Agent:
         tool_call: ToolCallBlock,
         queue: Queue,
     ) -> None:
-        """Execute a single tool call and forward every event into *queue*.
+        """执行单个工具调用并将所有事件转发到队列中。
+
+        该方法是并发执行的入口，每个工具调用会作为独立的协程运行，
+        并将产出的事件放入共享队列。
 
         Args:
-            tool_call (`ToolBlockCall`):
-                The tool call to execute.
-            queue (`Queue`):
-                The shared async queue that collects events from all
-                concurrent workers.
+            tool_call:
+                待执行的工具调用
+            queue:
+                收集所有并发 worker 事件的共享异步队列
         """
         async for evt in self._execute_tool_call(tool_call):
             await queue.put(evt)
@@ -1292,61 +1320,59 @@ class Agent:
         | ToolResultEndEvent,
         None,
     ]:
-        """Execute a single tool call with permission checking and context
-        management.
+        """执行单个工具调用的完整生命周期，包含权限检查和上下文管理。
 
-        This method handles the full tool call lifecycle: input validation,
-        permission checking, event emission, and context writes.  The raw
-        tool execution (``toolkit.call_tool``) is delegated to
-        :meth:`_acting`, which is the hook point for ``on_acting``
-        middleware.
+        生命周期流程：
+        1. **输入验证**：检查工具可用性 → JSON 解析 → Schema 验证
+        2. **权限检查**：通过 PermissionEngine 判断是否允许执行
+        3. **权限处理**：
+           - ASK/PASSTHROUGH：产出 RequireUserConfirmEvent，等待用户确认
+           - DENY：产出错误结果
+           - ALLOW：进入实际执行
+        4. **实际执行**：委托给 _acting 方法（中间件钩子点）
+        5. **结果截断**：如果结果超过 token 限制，进行截断并卸载
 
         Args:
-            tool_call (`ToolCallBlock`):
-                The tool call block to be executed.
+            tool_call:
+                待执行的工具调用块
 
         Yields:
-            `RequireUserConfirmEvent \
-            | RequireExternalExecutionEvent \
-            | ToolResultStartEvent \
-            | ToolResultTextDeltaEvent \
-            | ToolResultDataDeltaEvent \
-            | ToolResultEndEvent`:
-                The events generated during the tool call execution.
+            工具调用执行过程中生成的事件
         """
         # ===================================================================
-        # Step 1: Check and parse the tool call input:
-        #  - if failed, directly return the error message to the agent
-        #  - if success, continue to permission checking and tool execution
+        # 步骤 1：检查并解析工具调用输入
+        #  - 失败：直接返回错误消息给 agent
+        #  - 成功：继续权限检查和工具执行
         # ===================================================================
         try:
-            # Check if the tool is available
+            # 检查工具是否可用（是否存在且属于已激活的工具组）
             tool = await self.toolkit.check_tool_available(
                 tool_call.name,
                 self.state.tool_context.activated_groups,
             )
 
-            # Try to parse the input with the tool schema
+            # 尝试用工具的 JSON Schema 解析输入
             parsed_input = _json_loads_with_repair(
                 tool_call.input,
                 tool.input_schema,
             )
 
-            # Validate the parsed input with the tool schema
-            # TODO: Maybe some logic to mix the validation error in runtime
+            # 用 JSON Schema 验证解析后的输入
+            # TODO: 或许可以在运行时混合验证错误逻辑
             try:
                 jsonschema.validate(parsed_input, tool.input_schema)
             except jsonschema.ValidationError as e:
                 raise AgentOrientedException(
-                    f"Input validation failed for tool '{tool_call.name}': "
+                    f"工具 '{tool_call.name}' 的输入验证失败: "
                     f"{e.message}",
                 ) from e
 
-        # The exceptions that
-        #  - cannot found tool
-        #  - tool not available
-        #  - input parsing failure
+        # 以下异常表示：
+        #  - 找不到工具
+        #  - 工具不可用
+        #  - 输入解析失败
         except AgentOrientedException as e:
+            # 将错误包装为工具结果返回给 agent
             async for evt in self._handle_error_tool_call(
                 tool_call,
                 e.message,
@@ -1357,13 +1383,13 @@ class Agent:
             return
 
         # ===================================================================
-        # Step 2: Check permission by toolkit and permission engine
+        # 步骤 2：通过工具集和权限引擎进行权限检查
         # ===================================================================
         if tool_call.state == ToolCallState.ALLOWED:
-            # Already allowed by user confirmation, skip permission checking
+            # 已经被用户确认允许，跳过权限检查
             decision = PermissionDecision(
                 behavior=PermissionBehavior.ALLOW,
-                message="Already allowed by user confirmation.",
+                message="已被用户确认允许。",
             )
         else:
             decision = await self._engine.check_permission(
@@ -1372,16 +1398,16 @@ class Agent:
             )
 
         # ===================================================================
-        # Step 3: Handle the permission and execute the tool call if allowed
+        # 步骤 3：根据权限决策处理并执行
         # ===================================================================
 
-        # Case 1: Ask for user confirmation if needed
+        # 情况 1：需要用户确认
         if decision.behavior in [
             PermissionBehavior.ASK,
             PermissionBehavior.PASSTHROUGH,
         ]:
-            # Set the state of the tool call to "ask"
-            # **Note** the update must be done before yielding the event
+            # 将工具调用状态设为"请求确认"
+            # **注意**：状态更新必须在产出事件之前完成
             self._update_tool_call_state(
                 tool_call.id,
                 ToolCallState.ASKING,
@@ -1394,7 +1420,7 @@ class Agent:
             )
             return
 
-        # Case 2: Denied by the permission system
+        # 情况 2：被权限系统拒绝
         if decision.behavior == PermissionBehavior.DENY:
             async for evt in self._handle_error_tool_call(
                 tool_call,
@@ -1405,25 +1431,23 @@ class Agent:
 
             return
 
-        # Case 3: Allowed by the permission system, execute the tool call and
-        #  yield the events
+        # 情况 3：被权限系统允许，执行工具调用并产出事件
         if decision.behavior == PermissionBehavior.ALLOW:
             self._update_tool_call_state(
                 tool_call.id,
                 ToolCallState.ALLOWED,
             )
-            # Send start event
+            # 发送开始事件
             yield ToolResultStartEvent(
                 reply_id=self.state.reply_id,
                 tool_call_id=tool_call.id,
                 tool_call_name=tool_call.name,
             )
-            # Send requiring external execution event if it's an external tool
+            # 如果是外部工具，产出外部执行请求事件
             if tool.is_external_tool:
-                # Update the state to "submitted" BEFORE yielding
-                # because the outer loop will break immediately after
-                # receiving this event, preventing any code after yield
-                # from executing
+                # 在产出事件之前将状态更新为"已提交"，
+                # 因为外部循环在收到此事件后会立即 break，
+                # 阻止了 yield 之后代码的执行
                 self._update_tool_call_state(
                     tool_call.id,
                     ToolCallState.SUBMITTED,
@@ -1435,10 +1459,10 @@ class Agent:
                 return
 
             # ================================================================
-            # Step 4: Delegate raw execution to _acting (middleware hook point)
+            # 步骤 4：将原始执行委托给 _acting（中间件钩子点）
             # ================================================================
             async for chunk in self._acting(tool_call):
-                # The ToolResponse is the last and completed tool result here
+                # ToolResponse 是最后一个且完整的工具结果
                 if isinstance(chunk, ToolResponse):
                     tool_result_block = ToolResultBlock(
                         id=tool_call.id,
@@ -1450,7 +1474,7 @@ class Agent:
                     )
 
                     # ========================================================
-                    # Step 5: Truncate the tool result if exceed
+                    # 步骤 5：如果工具结果超过 token 限制，进行截断
                     # ========================================================
                     (
                         reserved_tool_result_block,
@@ -1459,13 +1483,12 @@ class Agent:
                         tool_result_block,
                     )
 
-                    # If offload result is not empty, attach reminder to the
-                    # reserved context
+                    # 如果有被卸载的部分，在保留的上下文中附加提醒信息
                     if offload_tool_result_block is not None:
                         reminder = (
-                            "\n<<<TRUNCATED>>>\n<system-reminder>The "
-                            "remaining content has been omitted for "
-                            "limited context.{offload_reminder}"
+                            "\n<<<已截断>>>\n<system-reminder>"
+                            "由于上下文限制，剩余内容已被省略。"
+                            "{offload_reminder}"
                             "</system-reminder>"
                         )
 
@@ -1477,15 +1500,15 @@ class Agent:
                             )
 
                             offload_reminder = (
-                                f" You can refer to the file in '{path}' "
-                                f"for the truncated content if needed."
+                                f" 你可以引用 '{path}' 中的文件"
+                                f"来获取被截断的内容。"
                             )
 
                         reminder = reminder.format(
                             offload_reminder=offload_reminder,
                         )
 
-                        # Insert the reminder to the tool result output
+                        # 将提醒信息插入到工具结果输出的末尾
                         if isinstance(reserved_tool_result_block.output, str):
                             reserved_tool_result_block.output += reminder
 
@@ -1504,13 +1527,13 @@ class Agent:
                                 TextBlock(text=reminder),
                             ]
 
+                    # 保存到上下文，结束工具调用的生命周期
                     self._save_to_context([reserved_tool_result_block])
-                    # Ends the tool call lifecycle.
                     self._update_tool_call_state(
                         tool_call.id,
                         ToolCallState.FINISHED,
                     )
-                    # The ended event for the tool result
+                    # 产出工具结果结束事件
                     yield ToolResultEndEvent(
                         reply_id=self.state.reply_id,
                         tool_call_id=tool_call.id,
@@ -1518,7 +1541,7 @@ class Agent:
                     )
 
                 else:
-                    # Intermediate ToolChunk — convert to streaming events
+                    # 中间 ToolChunk —— 转换为流式事件
                     async for evt in self._convert_tool_chunk_to_event(
                         tool_call.id,
                         chunk.content,
@@ -1528,29 +1551,27 @@ class Agent:
             return
 
         raise ValueError(
-            f"Invalid permission decision behavior: {decision.behavior}",
+            f"无效的权限决策行为: {decision.behavior}",
         )
 
     async def _acting(
         self,
         tool_call: ToolCallBlock,
     ) -> AsyncGenerator["ToolChunk | ToolResponse", None]:
-        """Raw tool execution entry point (maybe wrapped by middleware).
+        """原始工具执行入口点（可能被中间件包装）。
 
-        This method is the hook point for ``on_acting`` middleware.  It
-        delegates to :meth:`_acting_impl` which wraps
-        ``toolkit.call_tool`` directly.  Permission checking and context
-        writes are **not** part of this method — they are handled by
-        :meth:`_execute_tool_call` before and after this call.
+        此方法是 ``on_acting`` 中间件的钩子点。它会委托给
+        :meth:`_acting_impl`，后者直接包装 ``toolkit.call_tool``。
+        权限检查和上下文写入**不**在此方法中 —— 它们由
+        :meth:`_execute_tool_call` 在此调用之前和之后处理。
 
         Args:
-            tool_call (`ToolCallBlock`):
-                The tool call block to execute.
+            tool_call:
+                待执行的工具调用块
 
         Yields:
-            `ToolChunk | ToolResponse`:
-                Intermediate :class:`~agentscope.tool.ToolChunk` objects
-                followed by a final :class:`~agentscope.tool.ToolResponse`.
+            中间的 :class:`~agentscope.tool.ToolChunk` 对象，
+            最终以 :class:`~agentscope.tool.ToolResponse` 结尾
         """
         if not self._acting_middlewares:
             async for item in self._acting_impl(tool_call):
@@ -1561,6 +1582,7 @@ class Agent:
                 index: int = 0,
                 tool_call: ToolCallBlock = tool_call,
             ) -> AsyncGenerator:
+                """递归执行 on_acting 中间件链。"""
                 if index >= len(self._acting_middlewares):
                     async for item in self._acting_impl(tool_call):
                         yield item
@@ -1586,28 +1608,25 @@ class Agent:
         self,
         tool_call: ToolCallBlock,
     ) -> AsyncGenerator["ToolChunk | ToolResponse", None]:
-        """Core tool execution logic.
+        """工具执行的核心逻辑。
 
-        Wraps :meth:`~agentscope.tool.Toolkit.call_tool` and yields its
-        output unchanged.  Does **not** perform permission checking or
-        write to the agent context — those responsibilities belong to
-        :meth:`_execute_tool_call`.
+        包装 :meth:`~agentscope.tool.Toolkit.call_tool` 并原样产出其输出。
+        **不**执行权限检查或写入 agent 上下文 —— 这些职责属于
+        :meth:`_execute_tool_call`。
 
         .. note::
-            Tools with ``is_state_injected=True`` receive the live
-            ``agent.state`` object.  Offloading such tools to a background
-            task (via ``on_acting`` middleware) may cause concurrent state
-            mutations.  TODO: block background offloading for
-            state-injected tools.
+            设置了 ``is_state_injected=True`` 的工具会接收到实时的
+            ``agent.state`` 对象。通过 ``on_acting`` 中间件将此类工具
+            卸载到后台任务可能导致并发状态修改。
+            TODO: 阻止对注入状态的工具进行后台卸载。
 
         Args:
-            tool_call (`ToolCallBlock`):
-                The tool call block to execute.
+            tool_call:
+                待执行的工具调用块
 
         Yields:
-            `ToolChunk | ToolResponse`:
-                Intermediate :class:`~agentscope.tool.ToolChunk` objects
-                followed by a final :class:`~agentscope.tool.ToolResponse`.
+            中间的 :class:`~agentscope.tool.ToolChunk` 对象，
+            最终以 :class:`~agentscope.tool.ToolResponse` 结尾
         """
         async for chunk in self.toolkit.call_tool(tool_call, self.state):
             yield chunk
@@ -1624,23 +1643,24 @@ class Agent:
         | ToolResultEndEvent,
         None,
     ]:
-        """A quick handling for the non-streaming tool results, and ends the
-        lifecycle of the tool call by updating its state to "finished".
+        """快速处理非流式工具结果，并将工具调用的状态更新为"已完成"，
+        结束其生命周期。
+
+        适用于以下场景：
+        - 工具输入验证失败（state=ERROR）
+        - 工具调用被权限系统拒绝（state=DENIED）
+        - 工具调用被用户拒绝（state=DENIED）
 
         Args:
-            tool_call (`ToolCallBlock`):
-                The tool call block that has errors.
-            message (`str`):
-                The error message to be returned for the tool call.
-            state (`ToolResultState`):
-                The state of the tool result, which can be "error", "denied",
+            tool_call:
+                出错的工具调用块
+            message:
+                返回的错误/拒绝消息
+            state:
+                工具结果的状态（error 或 denied）
 
         Yields:
-            `ToolResultStartEvent \
-            | ToolResultTextDeltaEvent \
-            | ToolResultDataDeltaEvent \
-            | ToolResultEndEvent`:
-                The events generated for the error tool call.
+            为错误工具调用生成的事件序列
         """
 
         yield ToolResultStartEvent(
@@ -1654,7 +1674,7 @@ class Agent:
             state=state,
         )
 
-        # Return the result directly to the agent
+        # 将错误结果直接保存到上下文
         self._save_to_context(
             [
                 ToolResultBlock(
@@ -1666,6 +1686,7 @@ class Agent:
             ],
         )
 
+        # 将工具结果转换为流式事件
         async for evt in self._convert_tool_chunk_to_event(
             tool_call.id,
             result.content,
@@ -1678,13 +1699,14 @@ class Agent:
             state=state,
         )
 
+        # 更新工具调用状态为已完成
         self._update_tool_call_state(
             tool_call.id,
             ToolCallState.FINISHED,
         )
 
     # =======================================================================
-    # Context management related methods
+    # 上下文管理相关方法
     # =======================================================================
 
     async def _split_context_for_compression(
@@ -1692,52 +1714,57 @@ class Agent:
         to_reserved_tokens: float,
         tools: list[dict],
     ) -> tuple[list[Msg], list[Msg]]:
-        """Split context into parts to compress and parts to keep recent.
+        """将上下文分为"待压缩"和"保留"两部分。
+
+        从最新的消息开始反向遍历，找到使保留部分 token 数不超过
+        ``to_reserved_tokens`` 的最早位置作为分割点。
+        边界消息会进一步按内容块粒度拆分，确保不会在配对的
+        tool_call 和 tool_result 之间切断。
 
         Args:
-            to_reserved_tokens (`float`):
-                The tokens to be reserved.
-            tools (`list[dict]`):
-                The tools JSON schemas used for token counting.
+            to_reserved_tokens:
+                保留部分允许的最大 token 数
+            tools:
+                工具 JSON Schema 列表，用于 token 计数
 
         Returns:
-            `tuple[list[Msg], list[Msg]]`:
-                The message objects to be compressed and reserved during
-                context compression.
+            一个元组：(待压缩的消息列表, 保留的消息列表)
         """
 
-        # The system prompt
+        # 系统提示词
         system_msg = [
             SystemMsg(name="system", content=await self._get_system_prompt()),
         ]
 
-        # Append the current summary if exists
+        # 如果有当前摘要，追加到系统消息中
         if self.state.summary:
             system_msg.append(
                 UserMsg("user", self.state.summary),
             )
 
+        # 从最新的消息开始反向遍历，找到保留部分的分割点
         msg_index = len(self.state.context) - 1
         while msg_index >= 0:
-            # Count the tokens when msgs after msg_index are reserved
+            # 计算从 msg_index 之后的消息加上系统消息的 token 数
             reserved_tokens = await self.model.count_tokens(
                 system_msg + self.state.context[msg_index:],
                 tools,
             )
-            # If reserved tokens exceed the limit
+            # 如果保留部分的 token 数超过了限制
             if reserved_tokens >= to_reserved_tokens:
                 break
             msg_index -= 1
 
+        # 所有消息都在保留限制内，无需压缩
         if msg_index < 0:
             return [], deepcopy(self.state.context)
 
-        # The msgs that won't exceed the reserved token limit
+        # 分割上下文
         msgs_to_compress = self.state.context[:msg_index]
         msgs_to_reserve = self.state.context[msg_index + 1 :]
         boundary_msg = self.state.context[msg_index]
 
-        # Handle the boundary Msg
+        # 处理边界消息 —— 尝试按内容块粒度进一步拆分
         boundary_msg_to_compress = deepcopy(boundary_msg)
         boundary_msg_to_reserve = deepcopy(boundary_msg)
 
@@ -1757,24 +1784,26 @@ class Agent:
                 break
             block_index -= 1
 
-        # Adjust the block_index to avoid splitting tool call and result pairs
+        # 调整 block_index，确保不会在配对的 tool_call 和
+        # tool_result 之间切断
 
-        # Check if the reserved part has tool results that don't have the
-        # corresponding tool calls
+        # 检查保留部分是否有缺少对应 tool_call 的 tool_result
         remain_result_ids = {}
         for i in range(len(boundary_msg_content) - 1, block_index, -1):
             block = boundary_msg_content[i]
             if isinstance(block, ToolResultBlock):
                 remain_result_ids[block.id] = i
             elif isinstance(block, ToolCallBlock):
+                # 如果 tool_call 在保留部分，则对应的 tool_result
+                # 不需要单独保留
                 remain_result_ids.pop(block.id, None)
 
-        # Find the largest index of the remaining tool results, which doesn't
-        # have the corresponding tool calls in the reserved parts
+        # 找到保留部分中缺少对应 tool_call 的 tool_result 的最大索引，
+        # 将其也保留
         if remain_result_ids:
             block_index = max(remain_result_ids.values())
 
-        # Split the boundary msg content
+        # 按内容块粒度拆分边界消息
         boundary_msg_to_compress.content = boundary_msg_content[
             : block_index + 1
         ]
@@ -1794,7 +1823,15 @@ class Agent:
         self,
         msgs_to_reserve: list[Msg],
     ) -> None:
-        """Clean Read caches not referenced by reserved Read tool calls."""
+        """清理未被保留的 Read 工具调用所引用的文件缓存。
+
+        在上下文压缩后调用，释放那些不再被保留部分引用的已读文件缓存，
+        以节省内存。
+
+        Args:
+            msgs_to_reserve:
+                上下文压缩后保留的消息列表
+        """
         reserved_paths: set[str] = set()
         for msg in msgs_to_reserve:
             for block in msg.get_content_blocks("tool_call"):
@@ -1820,36 +1857,37 @@ class Agent:
         self,
         tool_result: ToolResultBlock,
     ) -> tuple[ToolResultBlock, ToolResultBlock | None]:
-        """Split the tool result for compression.
+        """将工具结果按 token 限制进行截断拆分。
+
+        如果工具结果的 token 数在限制范围内，不做拆分直接返回。
+        否则，从末尾反向查找分割点，将结果分为"保留"和"卸载"两部分。
 
         Args:
-            tool_result (`ToolResultBlock`):
-                The tool result block.
+            tool_result:
+                待拆分的工具结果块
 
         Returns:
-            `tuple[ToolResultBlock, ToolResultBlock | None]`:
-                A tuple of the tool result blocks to reserved in context and
-                to offload (if any).
+            一个元组：(保留在上下文中的部分, 要卸载的部分（如果有）)
         """
         n_tokens = await self.model.count_tokens(
             [AssistantMsg(self.name, content=tool_result.output)],
             None,
         )
 
-        # Return the tool result without truncation
+        # 如果 token 数在限制范围内，直接返回原结果
         if n_tokens <= self.context_config.tool_result_limit:
             return tool_result, None
 
-        # Use a copied block for token counting
+        # 使用副本进行 token 计数，避免修改原始数据
         copied_tool_result = deepcopy(tool_result)
 
-        # Normalized into content blocks
+        # 将字符串输出标准化为内容块列表
         if isinstance(copied_tool_result.output, str):
             copied_tool_result.output = [
                 TextBlock(text=copied_tool_result.output),
             ]
 
-        # Find the index of the block that will exceed the limit
+        # 从末尾向前查找不会超过 token 限制的分割点
         boundary_index = 0
         for i in range(len(copied_tool_result.output) - 1, 0, -1):
             copied_tool_result.output = tool_result.output[:i]
@@ -1866,8 +1904,7 @@ class Agent:
                 boundary_index = i
                 break
 
-        # The blocks to reserve and offload (deep copy to avoid
-        # modifying original)
+        # 深拷贝保留和卸载的内容块
         reserved_blocks: list = [
             deepcopy(b) for b in tool_result.output[:boundary_index]
         ]
@@ -1875,10 +1912,9 @@ class Agent:
             deepcopy(b) for b in tool_result.output[boundary_index + 1 :]
         ]
 
-        # Get the boundary block, if text block, we can truncate it
+        # 处理边界块：如果是文本块，可以按比例截断
         boundary_block = tool_result.output[boundary_index]
         if isinstance(boundary_block, TextBlock):
-            # Truncate it
             truncated_text = boundary_block.text
             cur_tokens = await self.model.count_tokens(
                 [AssistantMsg(self.name, content=reserved_blocks)],
@@ -1893,7 +1929,7 @@ class Agent:
                 ],
                 None,
             )
-            # Truncate the text by proportion of tokens
+            # 按 token 比例截断文本
             token_delta = cur_tokens_plus - cur_tokens
             remaining_token_budget = (
                 self.context_config.tool_result_limit - cur_tokens
@@ -1914,6 +1950,7 @@ class Agent:
             reserved_text = truncated_text[:reserved_tokens]
             offload_text = truncated_text[reserved_tokens:]
 
+            # 将保留的文本拼接到保留块列表的末尾
             if reserved_text:
                 if (
                     len(reserved_blocks) > 0
@@ -1926,6 +1963,7 @@ class Agent:
                         TextBlock(text=reserved_text, id=boundary_block.id),
                     )
 
+            # 将卸载的文本拼接到卸载块列表的开头
             if offload_text:
                 if (
                     len(offload_blocks) > 0
@@ -1942,13 +1980,13 @@ class Agent:
                     )
 
         else:
-            # Drop the boundary block if inseparable
+            # 非文本块（如 DataBlock）无法拆分，整体放入卸载部分
             offload_blocks.insert(0, boundary_block)
 
         if len(offload_blocks) == 0:
             return tool_result, None
 
-        # Create new ToolResultBlock instances for reserved and offload
+        # 创建保留和卸载的 ToolResultBlock 实例
         reserved_tool_result = ToolResultBlock(
             id=tool_result.id,
             name=tool_result.name,
@@ -1965,20 +2003,30 @@ class Agent:
         return reserved_tool_result, offload_tool_result
 
     # ======================================================================
-    # Agent internal utility methods
+    # Agent 内部工具方法
     # ======================================================================
     async def _get_system_prompt(self) -> str:
-        """Get the system prompt of the agent."""
+        """获取 agent 的系统提示词。
+
+        系统提示词由以下部分组成：
+        1. 初始化时传入的 system_prompt
+        2. 技能相关的指令（从 toolkit 中获取）
+        3. 工作区 / offloader 相关的指令
+        4. 应用 system_prompt 中间件的转换结果
+
+        Returns:
+            拼接并处理后的完整系统提示词字符串
+        """
         prompt = [self._system_prompt]
 
-        # Skill related instructions
+        # 技能相关指令
         skill_instructions = await self.toolkit.get_skill_instructions(
             self.state.tool_context.activated_groups,
         )
         if skill_instructions:
             prompt.append(skill_instructions)
 
-        # Workspace & offloader instructions
+        # 工作区和卸载器指令
         if isinstance(self.offloader, WorkspaceBase):
             offload_instructions = await self.offloader.get_instructions()
             if offload_instructions:
@@ -1986,33 +2034,32 @@ class Agent:
 
         result = "\n".join(prompt)
 
-        # Apply system_prompt middlewares sequentially (transformer pattern)
+        # 顺序应用 system_prompt 中间件（转换器模式）
         for mw in self._system_prompt_middlewares:
             result = await mw.on_system_prompt(self, result)
 
         return result
 
     async def _prepare_model_input(self) -> dict[str, Any]:
-        """A unified method to prepare the chat model input according to
-        the current context.
+        """根据当前上下文统一准备聊天模型的输入参数。
 
         Returns:
-            `dict[str, Any]`
-                The keyword arguments passed to the model.
+            包含 "messages" 和 "tools" 两个键的字典，
+            可直接作为 ``**kwargs`` 传递给模型
         """
-        # The system prompt
+        # 系统提示词
         messages = [
             SystemMsg(name="system", content=await self._get_system_prompt()),
         ]
-        # The compressed summary
+        # 压缩后的摘要（如果有）
         if self.state.summary:
             messages.append(
                 UserMsg(name="user", content=self.state.summary),
             )
-        # The conversation context
+        # 对话上下文
         messages.extend(self.state.context)
 
-        # Get the tools schemas
+        # 获取工具 schema 列表
         tools = await self.toolkit.get_tool_schemas(
             self.state.tool_context.activated_groups,
         )
@@ -2028,43 +2075,45 @@ class Agent:
         tools: list[dict],
         tool_choice: ToolChoice | None = None,
     ) -> ChatResponse | AsyncGenerator[ChatResponse, None]:
-        """Perform model inference with retry logic and middleware support.
+        """执行模型推理，包含重试逻辑和中间件支持。
+
+        重试策略：
+        1. 优先使用主模型，按 ``max_retries`` 配置进行重试
+        2. 主模型所有尝试都失败后，切换到 fallback 模型继续重试
+        3. 所有模型均失败后，抛出最后一个异常
 
         Args:
-            messages (`list[Msg]`):
-                The input messages to the model.
-            tools (`list[dict]`):
-                The function schemas of the tools.
-            tool_choice (`ToolChoice | None`, optional):
-                The tool choice strategy for the model call.
+            messages:
+                输入给模型的消息列表
+            tools:
+                工具的函数 schema 列表
+            tool_choice:
+                可选的工具选择策略
 
         Returns:
-            `ChatResponse | AsyncGenerator[ChatResponse, None]`:
-                The model response, which can be a `ChatResponse` for
-                non-streaming models, or an async generator yielding
-                `ChatResponse` chunks for streaming models.
+            - 非流式模型：返回 ChatResponse
+            - 流式模型：返回 AsyncGenerator，产出 ChatResponse chunk
         """
         models = [self.model]
 
-        # Fallback to the secondary model if the primary model fails after
-        # retries
+        # 如果配置了 fallback 模型，添加到候补列表中
         if self.model_config.fallback_model:
             models.append(self.model_config.fallback_model)
 
         last_exception = None
-        # ``max_retries`` is the number of retries on top of the initial
-        # call (mirrors ``ChatModelBase.max_retries``), so total attempts
-        # per model is ``max_retries + 1``.
+        # max_retries 是初始调用之外的额外重试次数（映射
+        # ChatModelBase.max_retries），因此每个模型的总尝试次数为
+        # max_retries + 1
         for index, model in enumerate(models):
             if index > 0:
                 logger.info(
-                    "Fallback to model '%s'",
+                    "切换到 fallback 模型 '%s'",
                     model.model,
                 )
 
             for attempt in range(self.model_config.max_retries + 1):
                 try:
-                    # Apply middleware to wrap the actual model() call
+                    # 应用 on_model_call 中间件包装实际的模型调用
                     if not self._model_call_middlewares:
                         return await model(
                             messages=messages,
@@ -2080,7 +2129,7 @@ class Agent:
                             tools: list[dict] = tools,
                             tool_choice: ToolChoice = tool_choice,
                         ) -> ChatResponse | AsyncGenerator[ChatResponse, None]:
-                            """Execute the model chain."""
+                            """执行 on_model_call 中间件链。"""
                             if index >= len(self._model_call_middlewares):
                                 return await current_model(
                                     messages=messages,
@@ -2117,33 +2166,31 @@ class Agent:
                         return await execute_chain()
                 except Exception as e:
                     last_exception = e
-                    # Only log a "Retrying" message when there's actually a
-                    # next attempt left for this model. When ``max_retries=0``
-                    # or the last retry has been used, the outer loop either
-                    # falls over to the fallback or raises.
+                    # 只有当还有剩余重试次数时才记录 "Retrying" 日志。
+                    # 当 max_retries=0 或最后一次重试已用完时，
+                    # 外层循环要么切换到 fallback 模型，要么抛出异常
                     if attempt < self.model_config.max_retries:
                         logger.warning(
-                            "Model %s call failed for agent %s. "
-                            "Retrying (%d/%d)...",
-                            model.model,
+                            "Agent %s 调用模型 %s 失败。"
+                            "正在重试 (%d/%d)...",
                             self.name,
+                            model.model,
                             attempt + 1,
                             self.model_config.max_retries,
                         )
                     else:
                         logger.warning(
-                            "Model %s exhausted all %d attempt(s) "
-                            "for agent %s.",
+                            "Agent %s 的模型 %s 已耗尽全部 %d 次尝试。",
+                            self.name,
                             model.model,
                             self.model_config.max_retries + 1,
-                            self.name,
                         )
 
         if last_exception:
             raise last_exception from None
 
         raise RuntimeError(
-            "Model call failed after retries, but no exception was raised.",
+            "模型调用在重试后失败，但没有异常被抛出。",
         )
 
     def _update_tool_call_state(
@@ -2151,15 +2198,17 @@ class Agent:
         tool_call_id: str,
         state: ToolCallState,
     ) -> None:
-        """Update the tool call state. This function is to avoid the update
-        not reflected in the context due to the shallow copy of the content
-        blocks somewhere in the code.
+        """更新工具调用的状态。
+
+        此函数存在的原因是：由于代码中某些地方对内容块做了浅拷贝，
+        直接修改可能不会反映到上下文中。此方法通过直接操作
+        ``self.state.context`` 中的引用来确保状态更新生效。
 
         Args:
-            tool_call_id (`str`):
-                The tool call id to be updated.
-            state (`ToolCallState`):
-                The new state of the tool call.
+            tool_call_id:
+                待更新状态的工具调用 ID
+            state:
+                工具调用的新状态
         """
         if len(self.state.context) == 0:
             return
@@ -2182,11 +2231,22 @@ class Agent:
         ],
         usage: ChatUsage | None = None,
     ) -> None:
-        """Save content blocks into the context.
+        """将内容块保存到上下文。
 
-        Newly created :class:`AssistantMsg` uses ``self.state.reply_id`` as
-        its id so that one reply corresponds to one message and the message
-        id matches the ``reply_id`` carried by streaming events.
+        策略：
+        - 如果上下文中最后一条消息也是当前 agent 的 assistant 消息，
+          则追加到该消息中（合并多个回复片段）
+        - 否则创建新的 AssistantMsg 并追加到上下文末尾
+
+        新创建的 :class:`AssistantMsg` 使用 ``self.state.reply_id`` 作为
+        其 id，确保一个回复对应一条消息，且消息 id 与流式事件中的
+        ``reply_id`` 保持一致。
+
+        Args:
+            blocks:
+                要保存的内容块序列
+            usage:
+                本次模型调用的 token 用量信息
         """
         msg_usage = (
             Usage(
@@ -2209,6 +2269,7 @@ class Agent:
         else:
             last_msg = self.state.context[-1]
             if last_msg.role == "assistant" and last_msg.name == self.name:
+                # 与上一条 assistant 消息合并
                 if isinstance(last_msg.content, str):
                     last_msg.content = [TextBlock(text=last_msg.content)]
                 last_msg.content.extend(blocks)
@@ -2229,7 +2290,11 @@ class Agent:
                 )
 
     def _get_last_msg(self) -> Msg | None:
-        """Get the last message in the context that belongs to this agent."""
+        """获取上下文中属于当前 agent 的最后一条消息。
+
+        Returns:
+            Agent 的最后一条 assistant 消息，如果没有则返回 None
+        """
         if len(self.state.context) == 0:
             return None
         last_msg = self.state.context[-1]
@@ -2244,41 +2309,32 @@ class Agent:
         | tuple[Literal["reasoning"], None]
         | tuple[Literal["acting"], None]
     ):
-        """Check the next action for the agent
+        """检查 agent 的下一步动作。
 
-        Awaiting tool calls:
-            The tool calls waiting for the outside events (confirmation or
-            external execution results, state = "asking" or "submitted")
-        Executable tool calls:
-            The tool calls allowed by the incoming confirmation events and
-            haven't been executed yet (state = "allowed")
+        定义了三种工具调用状态：
+        - **等待中的工具调用**：等待外部事件（确认或外部执行结果），
+          状态为 "asking" 或 "submitted"
+        - **可执行的工具调用**：已被确认允许但尚未执行，状态为 "allowed"
 
-        The next action:
+        下一步动作决策矩阵：
 
-        |                          | Awaiting tool calls          | No awaiting tool call        |
-        | ------------------------ | ---------------------------- | ---------------------------- |
-        | Executable tool calls    | Acting executable tool calls | Acting executable tool calls |
-        | No executable tool calls | Exit the _reply              | Reasoning                    |
+        |                          | 有等待中的工具调用 | 无等待中的工具调用 |
+        | ------------------------ | ----------------- | ----------------- |
+        | 有可执行的工具调用       | 执行              | 执行              |
+        | 无可执行的工具调用       | 退出 _reply      | 推理              |
 
         Returns:
-            `tuple[Literal["exit"], Msg]`:
-                If there is no executable tool call and there are awaiting tool
-                calls, which means the agent is waiting for the outside events
-                and should not do anything before that, the next action is to
-                exit the _reply and wait for the outside events.
-            `tuple[Literal["reasoning"], None]`:
-                If there is no executable tool call and no awaiting tool call,
-                which means the agent has nothing to do in this iteration and
-                can continue reasoning for the next step.
-            `tuple[Literal["acting"], None]`:
-                If there are executable tool calls, which means the agent can
-                act by executing the tool calls.
+            - ``("exit", Msg)``：有等待中的工具调用但无可执行的——
+              agent 应退出 _reply 循环，等待外部事件
+            - ``("reasoning", None)``：无等待中的也无可执行的——
+              agent 应继续推理
+            - ``("acting", None)``：有可执行的工具调用——agent 应执行它们
         """  # noqa: E501
         last_msg = self._get_last_msg()
         if last_msg is None:
             return "reasoning", None
 
-        # In case wrong tool call state, first filter with the results
+        # 先根据已有结果过滤已完成的工具调用
         finished_ids = {
             _.id for _ in last_msg.get_content_blocks("tool_result")
         }
@@ -2288,7 +2344,7 @@ class Agent:
             if _.id not in finished_ids
         ]
 
-        # Find if there are executable or awaiting tool calls
+        # 分类：可执行的 vs 等待中的
         awaiting_tool_calls: list[ToolCallBlock] = []
         executable_tool_calls: list[ToolCallBlock] = []
 
@@ -2305,56 +2361,59 @@ class Agent:
                 confirming_names.append(_.name)
                 awaiting_tool_calls.append(_)
 
+        # 有可执行的工具调用 → 执行
         if executable_tool_calls:
             return "acting", None
 
+        # 等待中的工具调用 → 退出，生成等待提示消息
         if awaiting_tool_calls:
-            # Prepare the message
-            evt = ["I'm waiting for "]
+            evt = ["我正在等待 "]
             if asking_names:
                 evt += [
-                    f"user confirmation for {len(asking_names)} tool calls",
+                    f"对 {len(asking_names)} 个工具调用的用户确认",
                 ]
 
             if confirming_names:
                 if evt:
-                    evt += [", and "]
+                    evt += ["，以及 "]
                 evt += [
-                    f"external execution results for {len(confirming_names)} "
-                    f"tool calls",
+                    f"对 {len(confirming_names)} 个工具调用的外部执行结果",
                 ]
 
-            text = "".join(evt) + "."
+            text = "".join(evt) + "。"
 
             return "exit", AssistantMsg(
                 name=self.name,
                 content=[TextBlock(text=text)],
             )
 
+        # 既无可执行的也无等待中的 → 继续推理
         return "reasoning", None
 
     def _get_executable_tool_calls(self) -> list[ToolCallBlock]:
-        """Get tool calls from the last message that to be executed, which
-        means we should reserve the tool calls that:
+        """从最新消息中获取待执行的工具调用。
 
-        1. doesn't have results yet, **and**
-        2. haven't been submitted for external execution (state != "submitted")
+        排除条件：
+        1. 已经有对应结果（tool_result）的工具调用
+        2. 已经提交给外部执行且尚未返回的（state="submitted"）
+
+        Returns:
+            状态为 PENDING 或 ALLOWED 且无对应结果的工具调用列表
         """
         last_msg = self._get_last_msg()
         if last_msg is None:
             return []
 
-        # The tool results
+        # 已有结果的工具调用 ID 集合
         result_ids = {_.id for _ in last_msg.get_content_blocks("tool_result")}
-        # The tool calls that doesn't have results yet
+        # 没有对应结果的工具调用
         tool_calls_wo_results = [
             _
             for _ in last_msg.get_content_blocks("tool_call")
             if _.id not in result_ids
         ]
 
-        # Filter the ones that are "submitted", which already report the
-        # external execution requirement
+        # 过滤掉已提交外部执行的工具调用
         pending_tool_calls = [
             _
             for _ in tool_calls_wo_results
@@ -2371,18 +2430,25 @@ class Agent:
         block_ids: dict,
         chunk: ChatResponse,
     ) -> AsyncGenerator:
-        """Convert a ChatResponse chunk into a sequence of agent events. To
-        keep the identifiers of the content blocks reasonable, the input
-        blocks_ids is used to track the block ids.
+        """将 ChatResponse chunk 转换为 agent 事件序列。
+
+        该方法使用 ``block_ids`` 字典追踪各内容块的 ID，确保正确生成
+        start/delta/end 事件序列。对于同一个内容块：
+        - 第一次出现时生成 StartEvent
+        - 持续出现时生成 DeltaEvent
+        - 不再出现时生成 EndEvent
 
         Args:
-            block_ids (`dict`):
-                The block ids used to track the block generation.
-            chunk (`ChatResponse`):
-                The chat response chunk to be converted.
+            block_ids:
+                追踪内容块 ID 的字典：
+                - "text"：文本块 ID
+                - "thinking"：思考块 ID
+                - "tools"：活跃工具调用 ID 列表
+            chunk:
+                待转换的 ChatResponse chunk
         """
 
-        # Classify the content blocks into different types
+        # 按类型分类内容块
         text_blocks, thinking_blocks, tool_call_blocks = [], [], []
         for block in chunk.content:
             if isinstance(block, TextBlock):
@@ -2392,17 +2458,17 @@ class Agent:
             elif isinstance(block, ToolCallBlock):
                 tool_call_blocks.append(block)
 
-        # Handle the text blocks
+        # 处理文本块
         if text_blocks:
-            # If the current chunk has text blocks but no text block id,
-            # start with a start event
+            # 如果当前 chunk 有文本块但没有 text block id，
+            # 生成 StartEvent 并分配新 ID
             if not block_ids.get("text"):
                 block_ids["text"] = uuid.uuid4().hex
                 yield TextBlockStartEvent(
                     reply_id=self.state.reply_id,
                     block_id=block_ids["text"],
                 )
-            # Go on using the existing text block id to generate delta events
+            # 使用已有的 text block id 生成 DeltaEvent
             yield TextBlockDeltaEvent(
                 reply_id=self.state.reply_id,
                 block_id=block_ids["text"],
@@ -2410,22 +2476,21 @@ class Agent:
             )
 
         elif block_ids.get("text"):
+            # 之前有文本块但当前 chunk 没有 → 结束文本块
             yield TextBlockEndEvent(
                 reply_id=self.state.reply_id,
                 block_id=block_ids["text"],
             )
             block_ids["text"] = None
 
-        # Handle the thinking blocks
+        # 处理思考块（逻辑同上）
         if thinking_blocks:
-            # Generate a new thinking block id and start event
             if not block_ids.get("thinking"):
                 block_ids["thinking"] = uuid.uuid4().hex
                 yield ThinkingBlockStartEvent(
                     reply_id=self.state.reply_id,
                     block_id=block_ids["thinking"],
                 )
-            # Generate the thinking delta event with the existing id
             yield ThinkingBlockDeltaEvent(
                 reply_id=self.state.reply_id,
                 block_id=block_ids["thinking"],
@@ -2439,9 +2504,9 @@ class Agent:
             )
             block_ids["thinking"] = None
 
-        # Handle the tool calls that exist in the current chunk
+        # 处理当前 chunk 中存在的工具调用
         for tool_call in tool_call_blocks:
-            # Not in previous chunk, start with a start event
+            # 新出现的工具调用 → StartEvent
             if tool_call.id not in block_ids["tools"]:
                 block_ids["tools"].append(tool_call.id)
                 yield ToolCallStartEvent(
@@ -2449,14 +2514,14 @@ class Agent:
                     tool_call_id=tool_call.id,
                     tool_call_name=tool_call.name,
                 )
+            # 持续存在的 → DeltaEvent
             yield ToolCallDeltaEvent(
                 reply_id=self.state.reply_id,
                 tool_call_id=tool_call.id,
                 delta=tool_call.input,
             )
 
-        # Handle the tool calls that exist in the previous chunk but not in the
-        # current chunk
+        # 处理在前一个 chunk 中存在但当前 chunk 中消失的工具调用 → EndEvent
         finished_ids = set(block_ids["tools"]) - set(
             _.id for _ in tool_call_blocks
         )
@@ -2472,7 +2537,18 @@ class Agent:
         tool_call_id: str,
         output_blocks: str | List[TextBlock | DataBlock],
     ) -> AsyncGenerator:
-        """Convert a ToolChunk into a sequence of agent events."""
+        """将 ToolChunk 的输出转换为 agent 事件序列。
+
+        支持两种输出格式：
+        - 字符串：直接产出 ToolResultTextDeltaEvent
+        - 内容块列表：遍历每个 TextBlock/DataBlock 产出对应事件
+
+        Args:
+            tool_call_id:
+                对应的工具调用 ID
+            output_blocks:
+                工具输出的内容（字符串或内容块列表）
+        """
         if isinstance(output_blocks, str):
             yield ToolResultTextDeltaEvent(
                 reply_id=self.state.reply_id,

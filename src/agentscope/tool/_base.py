@@ -1,6 +1,9 @@
 # -*- coding: utf-8 -*-
 # pylint: disable=unused-argument
-"""The tool protocol in agentscope."""
+"""AgentScope 工具协议
+
+定义工具的统一接口和相关类。
+"""
 import os
 from abc import abstractmethod, ABC
 from pathlib import Path
@@ -20,52 +23,81 @@ from ._utils import _remove_title_field
 
 
 class ParamsBase(BaseModel):
-    """A base class for tool parameters that remove the title field from the
-    exported JSON schema.
+    """工具参数基类
+
+    从导出的 JSON schema 中移除 title 字段的工具参数基类。
     """
 
     @classmethod
     def model_json_schema(cls, *args: Any, **kwargs: Any) -> dict:
-        """An override implementation to remove the title field from the
-        exported schema.
+        """重写实现以从导出的 schema 中移除 title 字段
+
+        Returns:
+            不包含 title 字段的 JSON schema
         """
         return _remove_title_field(super().model_json_schema(*args, **kwargs))
 
 
 class ToolBase(ABC):
-    """The tool protocol."""
+    """工具协议基类
+
+    定义所有工具的统一接口。子类需要实现具体的工具逻辑。
+    """
 
     name: str
-    """The name presented to the agent."""
-    description: str
-    """The agent-oriented tool description."""
-    input_schema: dict[str, Any]
-    """The input schema of the tool, following JSON schema format."""
-    is_concurrency_safe: bool
-    """If this tool is concurrency safe."""
-    is_read_only: bool
-    """If this tool is read-only, which will be used in the permission
-    checking."""
-    is_external_tool: bool = False
-    """If this tool is an external tool, which doesn't need to implement the
-    __call__ method and the agent will yield the external tool call event."""
-    is_state_injected: bool = False
-    """If this tool requires agent state to be injected when called. If `True`,
-    the state will be injected by an argument named `_agent_state`. Note your
-    tool should be able to accept such argument.
-    """
-    is_mcp: bool = False
-    """If this tool is an MCP tool, which will be used in the permission"""
-    mcp_name: str | None = None
-    """The name of the MCP server this tool belongs to, which is required if
-    this tool is an MCP tool."""
+    """工具名称（展示给智能体）"""
 
-    # Class attributes for dangerous path checking
+    description: str
+    """面向智能体的工具描述"""
+
+    input_schema: dict[str, Any]
+    """工具的输入模式，遵循 JSON schema 格式"""
+
+    is_concurrency_safe: bool
+    """工具是否并发安全"""
+
+    is_read_only: bool
+    """工具是否为只读，用于权限检查"""
+
+    is_external_tool: bool = False
+    """是否为外部工具
+
+    外部工具不需要实现 __call__ 方法，
+    智能体会生成外部工具调用事件。
+    """
+
+    is_state_injected: bool = False
+    """是否需要注入智能体状态
+
+    如果为 True，状态将通过名为 `_agent_state` 的参数注入。
+    注意工具必须能够接受此参数。
+    """
+
+    is_mcp: bool = False
+    """是否为 MCP 工具
+
+    用于权限检查。
+    """
+
+    mcp_name: str | None = None
+    """MCP 服务器名称
+
+    该工具所属的 MCP 服务器名称。
+    如果是 MCP 工具则必须提供。
+    """
+
+    # 用于危险路径检查的类属性
     dangerous_files: list[str] = DEFAULT_DANGEROUS_FILES
-    """List of dangerous files that should be protected from auto-editing."""
+    """危险文件列表
+
+    应该被保护免受自动编辑的文件列表。
+    """
+
     dangerous_directories: list[str] = DEFAULT_DANGEROUS_DIRECTORIES
-    """List of dangerous directories that should be protected from
-    auto-editing."""
+    """危险目录列表
+
+    应该被保护免受自动编辑的目录列表。
+    """
 
     @abstractmethod
     async def check_permissions(
@@ -73,29 +105,35 @@ class ToolBase(ABC):
         tool_input: dict[str, Any],
         context: PermissionContext,
     ) -> PermissionDecision:
-        """Check permissions for the tool usage."""
+        """检查工具使用的权限
+
+        Args:
+            tool_input: 工具输入数据
+            context: 权限上下文
+
+        Returns:
+            权限决策结果
+        """
 
     async def check_read_only(
         self,
         tool_input: dict[str, Any],
     ) -> bool:
-        """Decide whether this specific invocation is read-only.
+        """判断特定调用是否为只读
 
-        Returns the static :attr:`is_read_only` attribute by default.
-        Subclasses with input-dependent semantics (e.g. ``Bash``) should
-        override this to inspect ``tool_input`` — for example, ``Bash`` is
-        statically marked as not read-only but ``ls -a`` is in fact read-only.
+        默认返回静态的 :attr:`is_read_only` 属性。
+        具有输入相关语义的子类（如 ``Bash``）应重写此方法
+        以检查 ``tool_input`` — 例如，``Bash`` 静态标记为非只读，
+        但 ``ls -a`` 实际上是只读的。
 
-        Should be cheap — the permission engine may call this before the
-        full :meth:`check_permissions` flow.
+        应该轻量执行 — 权限引擎可能在完整的 :meth:`check_permissions`
+        流程之前调用此方法。
 
         Args:
-            tool_input (`dict[str, Any]`):
-                The tool input data for this invocation.
+            tool_input: 此调用的工具输入数据
 
         Returns:
-            `bool`:
-                ``True`` if this invocation is read-only, ``False`` otherwise.
+            如果此调用为只读返回 True，否则返回 False
         """
         return self.is_read_only
 

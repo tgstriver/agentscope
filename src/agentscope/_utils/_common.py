@@ -1,5 +1,9 @@
 # -*- coding: utf-8 -*-
-"""The common utilities for agentscope library."""
+"""AgentScope 通用工具模块
+
+提供项目中使用的通用工具函数，包括 JSON 解析、时间戳生成、
+异步函数判断与执行、网络请求和 UUID 生成等功能。
+"""
 import asyncio
 import base64
 import functools
@@ -22,27 +26,35 @@ def _json_loads_with_repair(
     json_str: str,
     schema: dict | None = None,
 ) -> dict:
-    """The given json_str maybe incomplete, e.g. '{"key', so we need to
-    repair and load it into a Python object.
+    """解析 JSON 字符串，支持自动修复不完整的 JSON
+
+    当模型输出不完整或格式错误的 JSON 时，尝试使用 json_repair 库修复。
+    主要用于解析 `tool_use` 中参数字段的流式输出。
 
     .. note::
-        This function is currently only used for parsing the streaming output
-        of the argument field in `tool_use`, so the parsed result must be a
-        dict.
+        该函数仅用于解析需要返回字典的 JSON 字符串（如工具调用参数）。
 
     Args:
-        json_str (`str`):
-            The JSON string to parse, which may be incomplete or malformed.
-        schema (`dict`, optional):
-            An optional JSON schema to guide the repair process.
+        json_str (str):
+            待解析的 JSON 字符串，可能是不完整或格式错误的
+        schema (dict, optional):
+            用于指导修复过程的 JSON schema，默认为 None
 
     Returns:
-        `dict`:
-            A dictionary parsed from the JSON string after repair attempts.
-            Returns an empty dict if all repair attempts fail.
+        dict:
+            解析成功后返回的字典对象
+
+    Raises:
+        ToolJSONDecodeError: 当所有修复尝试都失败时抛出，包含详细的错误信息
+
+    Examples:
+        >>> _json_loads_with_repair('{"key": "value"}')
+        {'key': 'value'}
+        >>> _json_loads_with_repair('{"key": ')  # 不完整的 JSON，尝试修复
+        {'key': ''}
     """
     try:
-        # Loads directly
+        # 直接解析
         res = json.loads(json_str)
         if isinstance(res, dict):
             return res
@@ -59,19 +71,17 @@ def _json_loads_with_repair(
         )
 
     try:
-        # Try to repair with json_repair
+        # 尝试使用 json_repair 修复
         repaired = repair_json(json_str, stream_stable=True, schema=schema)
         res = json.loads(repaired)
         if isinstance(res, dict):
             return res
 
     except Exception:
-        # Whatever the error is, we throw the original error message to the
-        # agent, which is more helpful for debugging.
+        # 无论什么错误，都抛出原始错误信息给 Agent，这对调试更有帮助
         pass
 
-    # If still failed, we throw the original error message to the agent, rather
-    # than the error from json_repair, which is less helpful for debugging.
+    # 如果仍然失败，将原始错误信息抛出，而不是 json_repair 的错误
     if len(json_str) > 200:
         error_json_str = json_str[:100] + "[TRUNCATE]" + json_str[-100:]
         ellipsis_hint = (
@@ -98,28 +108,52 @@ json.loads(your_tool_arguments)
 
 
 def _get_timestamp(add_random_suffix: bool = False) -> str:
-    """Get the current timestamp in the format YYYY-MM-DD HH:MM:SS.sss."""
+    """获取当前时间戳
+
+    返回格式为 YYYY-MM-DD HH:MM:SS.sss 的时间戳字符串。
+    可选择添加随机后缀以避免时间戳冲突。
+
+    Args:
+        add_random_suffix (bool, optional):
+            是否添加随机后缀，默认为 False
+
+    Returns:
+        str: 格式化的时间戳字符串
+
+    Examples:
+        >>> _get_timestamp()
+        '2026-06-12 10:30:45.123'
+        >>> _get_timestamp(add_random_suffix=True)
+        '2026-06-12 10:30:45.123_a1b2c3'
+    """
+    # 获取当前时间并格式化，保留毫秒
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
 
     if add_random_suffix:
-        # Add a random suffix to the timestamp
+        # 添加 3 字节随机十六进制后缀
         timestamp += f"_{os.urandom(3).hex()}"
 
     return timestamp
 
 
 async def _is_async_func(func: Callable) -> bool:
-    """Check if the given function is an async function, including
-    coroutine functions, async generators, and coroutine objects.
-    """
+    """判断函数是否为异步函数
 
+    支持识别协程函数、异步生成器、协程对象和部分异步函数。
+
+    Args:
+        func (Callable): 待判断的函数对象
+
+    Returns:
+        bool: 如果是异步函数返回 True，否则返回 False
+    """
     return (
-        inspect.iscoroutinefunction(func)
-        or inspect.isasyncgenfunction(func)
-        or isinstance(func, types.CoroutineType)
+        inspect.iscoroutinefunction(func)  # async def 函数
+        or inspect.isasyncgenfunction(func)  # async def 生成器
+        or isinstance(func, types.CoroutineType)  # 协程对象
         or isinstance(func, types.GeneratorType)
-        and asyncio.iscoroutine(func)
-        or isinstance(func, functools.partial)
+        and asyncio.iscoroutine(func)  # 异步生成器
+        or isinstance(func, functools.partial)  # functools.partial 包装的函数
         and await _is_async_func(func.func)
     )
 
@@ -129,21 +163,26 @@ async def _execute_async_or_sync_func(
     *args: Any,
     **kwargs: Any,
 ) -> Any:
-    """Execute an async or sync function based on its type.
+    """执行同步或异步函数
+
+    根据函数类型自动选择同步或异步执行方式。
 
     Args:
-        func (`Callable`):
-            The function to be executed, which can be either async or sync.
-        *args (`Any`):
-            Positional arguments to be passed to the function.
-        **kwargs (`Any`):
-            Keyword arguments to be passed to the function.
+        func (Callable): 要执行的函数，可以是同步或异步的
+        *args (Any): 传递给函数的位置参数
+        **kwargs (Any): 传递给函数的关键字参数
 
     Returns:
-        `Any`:
-            The result of the function execution.
-    """
+        Any: 函数执行结果
 
+    Examples:
+        >>> def sync_func(): return "sync"
+        >>> async def async_func(): return "async"
+        >>> await _execute_async_or_sync_func(sync_func)
+        'sync'
+        >>> await _execute_async_or_sync_func(async_func)
+        'async'
+    """
     if await _is_async_func(func):
         return await func(*args, **kwargs)
 
@@ -154,13 +193,26 @@ def _get_bytes_from_web_url(
     url: str,
     max_retries: int = 3,
 ) -> str:
-    """Get the bytes from a given URL.
+    """从 URL 获取字节内容
+
+    支持重试机制，自动处理文本和二进制内容（二进制内容会转为 base64）。
 
     Args:
-        url (`str`):
-            The URL to fetch the bytes from.
-        max_retries (`int`, defaults to `3`):
-            The maximum number of retries.
+        url (str): 要获取内容的 URL
+        max_retries (int, optional): 最大重试次数，默认为 3
+
+    Returns:
+        str: 获取到的内容，文本返回 UTF-8 解码后的字符串，
+             二进制内容返回 base64 编码字符串
+
+    Raises:
+        RuntimeError: 当所有重试都失败时抛出
+
+    Examples:
+        >>> _get_bytes_from_web_url("https://example.com/data.txt")
+        'content as text'
+        >>> _get_bytes_from_web_url("https://example.com/image.png")
+        'iVBORw0KGgoAAAANS...'  # base64 编码
     """
     for _ in range(max_retries):
         try:
@@ -169,6 +221,7 @@ def _get_bytes_from_web_url(
             return response.content.decode("utf-8")
 
         except UnicodeDecodeError:
+            # 二进制内容，转为 base64
             return base64.b64encode(response.content).decode("ascii")
 
         except Exception as e:
@@ -184,14 +237,20 @@ def _get_bytes_from_web_url(
 
 
 def _map_text_to_uuid(text: str) -> str:
-    """Map the given text to a deterministic UUID string.
+    """将文本映射为确定性 UUID
+
+    使用 UUID3 (基于 MD5) 和 DNS 命名空间，确保相同的文本始终生成相同的 UUID。
 
     Args:
-        text (`str`):
-            The input text to be mapped to a UUID.
+        text (str): 要映射的输入文本
 
     Returns:
-        `str`:
-            A deterministic UUID string derived from the input text.
+        str: 由输入文本派生的确定性 UUID 字符串
+
+    Examples:
+        >>> _map_text_to_uuid("hello")
+        '6ba7b810-9dad-11d1-80b4-00c04fd430c8'
+        >>> _map_text_to_uuid("hello")  # 相同输入产生相同 UUID
+        '6ba7b810-9dad-11d1-80b4-00c04fd430c8'
     """
     return str(uuid.uuid3(uuid.NAMESPACE_DNS, text))

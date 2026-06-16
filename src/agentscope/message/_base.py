@@ -1,5 +1,9 @@
 # -*- coding: utf-8 -*-
-"""The message class in agentscope."""
+"""消息模块
+
+定义消息类和相关的工厂函数，用于在 AgentScope 智能体之间
+存储和传输信息。
+"""
 import uuid
 from datetime import datetime
 from typing import Literal, List, overload, Sequence, Self, TYPE_CHECKING, Any
@@ -29,7 +33,13 @@ else:
 
 
 def _assert_user_content_blocks(content: Sequence[ContentBlock]) -> None:
-    """Assert that the content blocks in user message are valid."""
+    """验证用户消息的内容块是否有效
+
+    用户消息只能包含文本块或数据块。
+
+    Raises:
+        ValueError: 如果包含无效的内容块类型
+    """
     for block in content:
         if block.type not in ["text", "data"]:
             raise ValueError(
@@ -40,52 +50,77 @@ def _assert_user_content_blocks(content: Sequence[ContentBlock]) -> None:
 def _assert_system_content_blocks(
     content: Sequence[ContentBlock],
 ) -> None:
-    """Assert that the content blocks in system message are valid."""
+    """验证系统消息的内容块是否有效
+
+    系统消息只能包含文本块。
+
+    Raises:
+        ValueError: 如果包含无效的内容块类型
+    """
     for block in content:
         if block.type not in ["text"]:
             raise ValueError("System message can only contain text blocks.")
 
 
 def _to_blocks(content: str | list) -> list:
-    """Convert a plain string to a single-element TextBlock list."""
+    """将纯字符串转换为单元素 TextBlock 列表
+
+    Args:
+        content: 纯字符串或已为列表的内容
+
+    Returns:
+        内容块列表
+    """
     if isinstance(content, str):
         return [TextBlock(text=content)]
     return content
 
 
 class Usage(BaseModel):
-    """The token usage information of a message."""
+    """消息的 Token 使用信息
+
+    记录消息生成和处理的 Token 消耗情况。
+    """
 
     input_tokens: int
-    """The number of input tokens."""
+    """输入 Token 数量"""
     output_tokens: int
-    """The number of output tokens."""
+    """输出 Token 数量"""
 
 
 class Msg(BaseModel):
-    """The message class in AgentScope, responsible for information storage
-    and transmission among different agents."""
+    """消息基类
+
+    AgentScope 中的消息类，负责在不同智能体之间存储和传输信息。
+    """
 
     name: str
-    """The name of the sender."""
+    """发送者名称"""
     content: list[ContentBlock]
-    """The message content as a list of content blocks."""
+    """消息内容，以内容块列表形式存储"""
     role: Literal["user", "assistant", "system"]
-    """The role of the sender."""
+    """发送者角色：user（用户）、assistant（助手）或 system（系统）"""
     id: str = Field(default_factory=lambda: uuid.uuid4().hex)
-    """The message identifier."""
+    """消息唯一标识符"""
     metadata: dict = Field(default_factory=dict)
-    """The metadata of the message"""
+    """消息的元数据，可存储任意键值对"""
     created_at: str = Field(default_factory=lambda: datetime.now().isoformat())
-    """The creation time of the message"""
+    """消息创建时间，ISO 格式"""
     finished_at: str | None = Field(default=None)
-    """The finished time of the message"""
+    """消息完成时间，ISO 格式"""
     usage: Usage | None = Field(default=None)
-    """The token usage information of the message"""
+    """消息的 Token 使用信息"""
 
     @model_validator(mode="after")
     def validate_role_content(self) -> Self:
-        """Validate content blocks according to the role."""
+        """根据角色验证内容块的有效性
+
+        Returns:
+            验证后的消息对象
+
+        Raises:
+            ValueError: 当内容块与角色不匹配时抛出
+        """
         match self.role:
             case "user":
                 _assert_user_content_blocks(self.content)
@@ -99,19 +134,20 @@ class Msg(BaseModel):
         self,
         block_type: ContentBlockTypes | list[ContentBlockTypes] | None = None,
     ) -> bool:
-        """Check if the message has content blocks of the given type.
+        """检查消息是否包含指定类型的内容块
 
         Args:
-            block_type (`ContentBlockTypes | list[ContentBlockTypes] | None`, \
-            optional):
-                The type of the block to be checked. If `None`, all blocks will
-                be checked. If a list is provided, it checks if there are
-                blocks of any types in the list.
+            block_type: 要检查的块类型。如果为 None，检查是否有任何块。
+                        如果是列表，检查是否有列表中任意类型的块。
 
         Returns:
-            `bool`:
-                `True` if there are content blocks of the given type, `False`
-                otherwise.
+            bool: 如果存在指定类型的内容块返回 True，否则返回 False
+
+        Examples:
+            >>> msg.has_content_blocks("text")  # 检查是否有文本块
+            True
+            >>> msg.has_content_blocks(["text", "data"])  # 检查是否有文本或数据块
+            True
         """
         if block_type is None:
             return len(self.content) > 0
@@ -120,7 +156,20 @@ class Msg(BaseModel):
         return any(b.type in typs for b in self.content)
 
     def get_text_content(self, separator: str = "\n") -> str | None:
-        """Get the concatenated text from all TextBlocks."""
+        """获取所有文本块的连接文本
+
+        Args:
+            separator: 文本之间的分隔符，默认为换行符
+
+        Returns:
+            连接后的文本字符串，如果没有文本块则返回 None
+
+        Examples:
+            >>> msg.get_text_content()
+            '第一行\\n第二行'
+            >>> msg.get_text_content(separator=" | ")
+            '第一行 | 第二行'
+        """
         gathered = [b.text for b in self.content if b.type == "text"]
         return separator.join(gathered) if gathered else None
 
@@ -456,31 +505,24 @@ def UserMsg(
     finished_at: str | None = None,
     id: str | None = None,  # pylint: disable=redefined-builtin
 ) -> Msg:
-    """Create a user message with role ``"user"``.
+    """创建角色为 "user" 的用户消息
 
     Args:
-        name (`str`):
-            The name of the sender.
-        content (`str | list[TextBlock | DataBlock]`):
-            The message content. A plain string will be automatically wrapped
-            in a :class:`TextBlock`. Only :class:`TextBlock` and
-            :class:`DataBlock` are allowed for user messages.
-        metadata (`dict | None`, optional):
-            Arbitrary key-value metadata attached to the message. Defaults to
-            an empty dict when not provided.
-        created_at (`str | None`, optional):
-            ISO-format timestamp for when the message was created. Defaults to
-            the current time when not provided.
-        finished_at (`str | None`, optional):
-            ISO-format timestamp for when the message was finished. Defaults to
-            the same value as ``created_at`` when not provided.
-        id (`str | None`, optional):
-            A unique identifier for the message. A random UUID hex string is
-            generated when not provided.
+        name: 发送者名称
+        content: 消息内容。纯字符串会自动包装为 TextBlock。
+                用户消息只允许 TextBlock 和 DataBlock
+        metadata: 附加到消息的任意键值元数据，默认为空字典
+        created_at: 消息创建时间的 ISO 格式时间戳，默认为当前时间
+        finished_at: 消息完成时间的 ISO 格式时间戳，
+                    默认与 created_at 相同
+        id: 消息唯一标识符，未提供时生成随机 UUID 十六进制字符串
 
     Returns:
-        `Msg`:
-            A :class:`Msg` instance with ``role="user"``.
+        role 为 "user" 的 Msg 实例
+
+    Examples:
+        >>> UserMsg("Alice", "Hello, how are you?")
+        Msg(name='Alice', content=[TextBlock(text='Hello, how are you?')], role='user')
     """
     created_at = created_at or datetime.now().isoformat()
     if finished_at is None:
@@ -505,33 +547,24 @@ def AssistantMsg(
     id: str | None = None,  # pylint: disable=redefined-builtin
     usage: Usage | None = None,
 ) -> Msg:
-    """Create an assistant message with role ``"assistant"``.
+    """创建角色为 "assistant" 的助手消息
 
     Args:
-        name (`str`):
-            The name of the sender.
-        content (`str | list[ContentBlock]`):
-            The message content. A plain string will be automatically wrapped
-            in a :class:`TextBlock`. Any :class:`ContentBlock` subtype is
-            permitted for assistant messages.
-        metadata (`dict | None`, optional):
-            Arbitrary key-value metadata attached to the message. Defaults to
-            an empty dict when not provided.
-        created_at (`str | None`, optional):
-            ISO-format timestamp for when the message was created. Defaults to
-            the current time when not provided.
-        finished_at (`str | None`, optional):
-            ISO-format timestamp for when the message was finished. Not set by
-            default for assistant messages.
-        id (`str | None`, optional):
-            A unique identifier for the message. A random UUID hex string is
-            generated when not provided.
-        usage (`Usage | None`, optional):
-            The token usage information of the message.
+        name: 发送者名称
+        content: 消息内容。纯字符串会自动包装为 TextBlock。
+                助手消息允许任意 ContentBlock 子类型
+        metadata: 附加到消息的任意键值元数据，默认为空字典
+        created_at: 消息创建时间的 ISO 格式时间戳，默认为当前时间
+        finished_at: 消息完成时间的 ISO 格式时间戳，默认不设置
+        id: 消息唯一标识符，未提供时生成随机 UUID 十六进制字符串
+        usage: 消息的 Token 使用信息
 
     Returns:
-        `Msg`:
-            A :class:`Msg` instance with ``role="assistant"``.
+        role 为 "assistant" 的 Msg 实例
+
+    Examples:
+        >>> AssistantMsg("Bot", "I'm here to help!")
+        Msg(name='Bot', content=[TextBlock(text="I'm here to help!")], role='assistant')
     """
     return Msg(
         name=name,
@@ -553,31 +586,24 @@ def SystemMsg(
     finished_at: str | None = None,
     id: str | None = None,  # pylint: disable=redefined-builtin
 ) -> Msg:
-    """Create a system message with role ``"system"``.
+    """创建角色为 "system" 的系统消息
 
     Args:
-        name (`str`):
-            The name of the sender.
-        content (`str | list[TextBlock]`):
-            The message content. A plain string will be automatically wrapped
-            in a :class:`TextBlock`. Only :class:`TextBlock` is allowed for
-            system messages.
-        metadata (`dict | None`, optional):
-            Arbitrary key-value metadata attached to the message. Defaults to
-            an empty dict when not provided.
-        created_at (`str | None`, optional):
-            ISO-format timestamp for when the message was created. Defaults to
-            the current time when not provided.
-        finished_at (`str | None`, optional):
-            ISO-format timestamp for when the message was finished. Defaults to
-            the same value as ``created_at`` when not provided.
-        id (`str | None`, optional):
-            A unique identifier for the message. A random UUID hex string is
-            generated when not provided.
+        name: 发送者名称
+        content: 消息内容。纯字符串会自动包装为 TextBlock。
+                系统消息只允许 TextBlock
+        metadata: 附加到消息的任意键值元数据，默认为空字典
+        created_at: 消息创建时间的 ISO 格式时间戳，默认为当前时间
+        finished_at: 消息完成时间的 ISO 格式时间戳，
+                    默认与 created_at 相同
+        id: 消息唯一标识符，未提供时生成随机 UUID 十六进制字符串
 
     Returns:
-        `Msg`:
-            A :class:`Msg` instance with ``role="system"``.
+        role 为 "system" 的 Msg 实例
+
+    Examples:
+        >>> SystemMsg("System", "You are a helpful assistant.")
+        Msg(name='System', content=[TextBlock(text='You are a helpful assistant.')], role='system')
     """
     created_at = created_at or datetime.now().isoformat()
     if finished_at is None:

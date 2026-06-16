@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
-"""Toolkit assembly for an (agent, session) pair.
+"""为一对 (agent, session) 组装工具集（Toolkit）。
 
-The single entry point :func:`get_toolkit` gathers every tool source —
-workspace builtins, MCPs, skills, planning tools (Task*), background-task
-control (TaskStop), schedule control (Schedule*), team participation
-tools, and caller-supplied extras — into one :class:`Toolkit`.
+本模块的唯一入口函数 :func:`get_toolkit` 会收集所有工具来源 ——
+工作区内置工具、MCP、技能、规划工具（Task*）、后台任务控制工具（TaskStop）、
+调度控制工具（Schedule*）、团队协作工具以及调用方提供的额外工具 ——
+并整合成一个 :class:`Toolkit` 返回。
 """
 from typing import Any
 
@@ -36,79 +36,79 @@ async def get_toolkit(
     session_record: SessionRecord,
     extra_factory: AgentToolFactory | None = None,
 ) -> Toolkit:
-    """Assemble the complete :class:`Toolkit` for one chat turn.
+    """组装一次对话轮次所需的完整工具集（:class:`Toolkit`）。
 
-    Tool sources (in attachment order):
+    工具的挂载顺序如下：
 
-    1. Workspace builtins (Bash / Read / Write / Grep / …)
-    2. Planning tools (:class:`TaskCreate` / :class:`TaskList` /
-       :class:`TaskGet` / :class:`TaskUpdate`)
-    3. Background-task control (:class:`TaskStop`, from
-       :meth:`BackgroundTaskManager.list_tools`)
-    4. Schedule control (:class:`ScheduleCreate` / :class:`ScheduleView`
-       / :class:`ScheduleDelete` / :class:`ScheduleList`, from
-       :meth:`SchedulerManager.list_tools`). Only attached when the
-       session has a model configured (Schedule tools need a model to
-       fire new chats with).
-    5. Team tools — selected inline by ``agent_record.source``:
-       worker (``"team"``) gets only ``TeamSay``; everyone else gets
-       the full leader-side toolset
-       (``TeamCreate / AgentCreate / TeamSay / TeamDelete``)
-    6. Caller-supplied extras (``extra_factory``)
+    1. **工作区内置工具**（Bash / Read / Write / Grep 等）
+    2. **规划工具**（:class:`TaskCreate` / :class:`TaskList` /
+       :class:`TaskGet` / :class:`TaskUpdate`）—— 始终挂载
+    3. **后台任务控制工具**（通过 :meth:`BackgroundTaskManager.list_tools`
+       获取的 :class:`TaskStop`）
+    4. **调度控制工具**（:class:`ScheduleCreate` / :class:`ScheduleView`
+       / :class:`ScheduleDelete` / :class:`ScheduleList`，通过
+       :meth:`SchedulerManager.list_tools` 获取）。只有当会话配置了模型
+       时才会挂载（调度工具需要模型来触发新的对话）
+    5. **团队工具** —— 根据 ``agent_record.source`` 选择：
+       worker（来源为 ``"team"``）只会获得 ``TeamSay``；其他所有 agent
+       会获得完整的 leader 工具集
+       （``TeamCreate / AgentCreate / TeamSay / TeamDelete``）。
+       每个工具在调用时都会根据最新的 storage 状态自行检查前置条件
+       （我是否在团队中？我是不是 leader？），因此无需基于过时的
+       team_id 快照来决定挂载哪些工具
+    6. **调用方提供的额外工具**（通过 ``extra_factory`` 工厂函数生成）
 
-    Plus the workspace's skills and MCPs, which become the toolkit's
-    ``skills_or_loaders`` and ``mcps`` parameters.
+    此外，工作区中的技能和 MCP 会被作为 ``skills_or_loaders`` 和
+    ``mcps`` 参数传入 :class:`Toolkit`。
 
     Args:
-        storage (`StorageBase`):
-            Application storage backend; needed by team tools to read
-            fresh team / session state at call time, and by schedule
-            tools.
-        workspace (`WorkspaceBase`):
-            Pre-resolved per-session workspace (caller resolves it
-            via :meth:`WorkspaceManagerBase.get_workspace`). Used here
-            for tool / skill / MCP discovery.
-        scheduler_manager (`SchedulerManager`):
-            Application scheduler. Provides the four schedule tools and
-            persists schedules through it.
-        background_task_manager (`BackgroundTaskManager`):
-            Application background-task registry. Provides the
-            :class:`TaskStop` tool bound to its live task dict.
-        message_bus (`MessageBus`):
-            Application message bus; passed to team tools so they can
-            push HintBlocks + wakeups when delivering inter-session
-            messages.
-        user_id (`str`):
-            Caller user id.
-        agent_record (`AgentRecord`):
-            Pre-loaded agent record (loaded once by the caller). Its
-            ``source`` field determines which team tools are attached.
-        session_record (`SessionRecord`):
-            Pre-loaded session record (loaded once by the caller).
-            Used for the schedule-tool model configuration.
-        extra_factory (`AgentToolFactory | None`, optional):
-            Async factory invoked once per assembly to produce
-            user/session-specific extra tools.
+        storage:
+            应用的存储后端；团队工具在调用时需要读取最新的团队 / 会话状态，
+            调度工具也需要持久化调度记录
+        workspace:
+            已解析的、与当前会话绑定的工作区（调用方通过
+            :meth:`WorkspaceManagerBase.get_workspace` 解析）。
+            这里用于工具 / 技能 / MCP 的发现
+        scheduler_manager:
+            应用的调度管理器。提供四个调度工具，并通过它将调度记录持久化
+        background_task_manager:
+            应用的后台任务注册表。提供绑定到实时任务字典的
+            :class:`TaskStop` 工具
+        message_bus:
+            应用的消息总线；传递给团队工具，用于在发送跨会话消息时推送
+            HintBlock 和唤醒通知
+        user_id:
+            当前用户的 ID
+        agent_record:
+            已预加载的 agent 记录（由调用方一次性加载）。其 ``source``
+            字段决定挂载哪些团队工具
+        session_record:
+            已预加载的会话记录（由调用方一次性加载）。用于调度工具的
+            模型配置获取
+        extra_factory:
+            可选的异步工厂函数，每次调用都会生成用户 / 会话专属的额外工具
 
     Returns:
-        `Toolkit`: Fully populated toolkit (tools + skills + MCPs).
+        组装完成的 :class:`Toolkit`（包含工具 + 技能 + MCP）
     """
 
+    # 所有工具组的列表，最终传入 Toolkit 的 tool_groups 参数
     tool_groups = []
 
-    # The general tools running in the workspace
+    # 第一步：获取工作区内置的通用工具（Bash、Read、Write 等）
     tools = await workspace.list_tools()
 
-    # Planning tools — always on.
+    # 第二步：挂载规划工具 —— 始终可用
     tools += [TaskCreate(), TaskList(), TaskGet(), TaskUpdate()]
 
-    # Background-task control.
+    # 第三步：挂载后台任务控制工具（TaskStop）
     tools += await background_task_manager.list_tools()
 
-    # Schedule control. Requires a model config on this session because
-    # ``ScheduleCreate`` records it into new ``ScheduleRecord`` instances.
+    # 第四步：挂载调度控制工具。仅当会话配置了 chat_model_config
+    # 时才挂载，因为 ScheduleCreate 需要将模型配置持久化到
+    # ScheduleRecord 中，以便后续触发新会话时使用
     if session_record.config.chat_model_config is not None:
-        # Add schedule tools as a tool group
+        # 将调度工具包装为一个 ToolGroup，便于前端分组展示和描述
         tool_groups.append(
             ToolGroup(
                 name="schedule_tools",
@@ -132,12 +132,11 @@ time or interval"
             ),
         )
 
-    # Team tools — variant based on ``agent_record.source``. A worker
-    # only gets TeamSay (to report back); a user-owned agent always
-    # gets the full leader-side toolset. Each tool checks its own
-    # preconditions (am I in a team? am I the leader?) at call time
-    # against fresh storage, which is why the full set can be attached
-    # unconditionally without needing a stale snapshot of team_id.
+    # 第五步：挂载团队协作工具。根据 agent 的来源决定挂载哪些工具：
+    # - 如果是 team 创建的 worker agent，只能使用 TeamSay 向 leader 汇报
+    # - 如果是用户直接创建的 agent，获得完整的 leader 工具集
+    # 每个工具在调用时会自行校验前置条件（是否在团队中、是否为 leader），
+    # 因此无需在此处查询当前 team_id —— 可以无条件挂载完整工具集
     team_tool_kwargs: dict[str, Any] = {
         "storage": storage,
         "message_bus": message_bus,
@@ -146,8 +145,10 @@ time or interval"
         "agent_id": agent_record.id,
     }
     if agent_record.source == "team":
+        # team 创建的 worker agent：仅赋予汇报能力
         tools.append(TeamSay(**team_tool_kwargs, role="worker"))
     else:
+        # 用户直接创建的 agent：赋予完整的团队管理能力
         tools += [
             TeamCreate(**team_tool_kwargs),
             AgentCreate(**team_tool_kwargs),
@@ -155,7 +156,7 @@ time or interval"
             TeamDelete(**team_tool_kwargs),
         ]
 
-    # Caller-supplied extras.
+    # 第六步：挂载调用方通过工厂函数提供的额外工具
     if extra_factory is not None:
         tools += await extra_factory(
             user_id,
@@ -163,6 +164,7 @@ time or interval"
             session_record.id,
         )
 
+    # 组装并返回完整的 Toolkit：工具列表 + 技能/MCP + 工具组
     return Toolkit(
         tools=tools,
         skills_or_loaders=await workspace.list_skills(),
